@@ -15,6 +15,7 @@ object Export {
             val kind = when (r.kind) {
                 Kind.EVENT -> "일정"
                 Kind.SHARE -> "공유"
+                Kind.CHAT -> "GPT 대화"
                 else -> "메모"
             }
             out.write("\n## ${time.format(Instant.ofEpochMilli(r.ts).atZone(zone))} · ${r.title}\n\n")

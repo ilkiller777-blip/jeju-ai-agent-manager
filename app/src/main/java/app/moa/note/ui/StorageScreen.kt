@@ -5,11 +5,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.moa.note.StorageState
@@ -22,7 +28,18 @@ fun formatBytes(bytes: Long): String = when {
 }
 
 @Composable
-fun StorageScreen(state: StorageState, onBack: () -> Unit, onBench: () -> Unit, onCancel: () -> Unit, onExport: () -> Unit) {
+fun StorageScreen(
+    state: StorageState,
+    onBack: () -> Unit,
+    onBench: () -> Unit,
+    onCancel: () -> Unit,
+    onExport: () -> Unit,
+    cleaning: Boolean,
+    onImport: () -> Unit,
+    onPurge: () -> Unit,
+    onDeleteChats: () -> Unit,
+) {
+    var askDelete by rememberSaveable { mutableStateOf(false) }
     Page("저장공간", onBack) {
         Box("내 기록") {
             Line("기록 수", String.format(Locale.KOREAN, "%,d개", state.records))
@@ -35,6 +52,20 @@ fun StorageScreen(state: StorageState, onBack: () -> Unit, onBench: () -> Unit, 
             Line("전체 공간", formatBytes(state.totalBytes))
         }
         BigButton("내 기록 내보내기", onExport, filled = false)
+        BigButton("GPT 대화 가져오기", onImport, filled = false)
+
+        Box("정리") {
+            Text("지우거나 고친 글의 조각이 파일에 남아 있을 수 있어요. 아래 버튼을 누르면 흔적까지 없애요.", style = MaterialTheme.typography.bodyLarge)
+            if (cleaning) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("정리하는 중…", style = MaterialTheme.typography.titleMedium)
+            }
+            BigButton("지운 글 흔적까지 정리", onPurge, filled = false, enabled = !cleaning)
+            if (state.chats > 0) {
+                Line("가져온 GPT 질문", String.format(Locale.KOREAN, "%,d개", state.chats))
+                BigButton("가져온 GPT 대화 모두 지우기", { askDelete = true }, filled = false, enabled = !cleaning)
+            }
+        }
 
         Box("1년치 쌓기 시험") {
             Text(
@@ -62,6 +93,18 @@ fun StorageScreen(state: StorageState, onBack: () -> Unit, onBench: () -> Unit, 
             }
         }
     }
+    if (askDelete) DeleteChatsDialog({ askDelete = false }) { askDelete = false; onDeleteChats() }
+}
+
+@Composable
+private fun DeleteChatsDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("가져온 GPT 대화를 모두 지울까요?") },
+        text = { Text("모아에 가져온 대화만 지워요. GPT 앱의 대화와 내려받은 파일은 그대로예요. 되돌릴 수 없어요.") },
+        confirmButton = { TextButton(onConfirm) { Text("모두 지우기") } },
+        dismissButton = { TextButton(onDismiss) { Text("취소") } },
+    )
 }
 
 @Composable

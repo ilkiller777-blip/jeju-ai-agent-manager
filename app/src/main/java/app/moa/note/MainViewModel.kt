@@ -1,6 +1,7 @@
 package app.moa.note
 
 import android.app.Application
+import android.database.sqlite.SQLiteFullException
 import android.net.Uri
 import android.os.StatFs
 import androidx.compose.runtime.getValue
@@ -12,10 +13,18 @@ import app.moa.note.core.Query
 import app.moa.note.core.QueryParser
 import app.moa.note.data.Bench
 import app.moa.note.data.CalendarRepo
+import app.moa.note.data.ChatSummary
+import app.moa.note.data.GptImport
+import app.moa.note.data.Handoff
+import app.moa.note.data.Kind
 import app.moa.note.data.Export
 import app.moa.note.data.Rec
 import app.moa.note.data.Result
 import app.moa.note.data.Search
+import app.moa.note.ui.formatDate
+import app.moa.note.ui.formatTime
+import app.moa.note.ui.toDate
+import app.moa.note.ui.toTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,11 +39,50 @@ sealed interface Screen {
     data class Detail(val id: Long) : Screen
     data object Draft : Screen
     data object Storage : Screen
+    data object Import : Screen
+    data object Handoff : Screen
 }
 
-data class HomeState(val results: List<Result> = emptyList(), val keywords: List<String> = emptyList(), val searching: Boolean = false)
+data class HomeState(
+    val results: List<Result> = emptyList(),
+    val keywords: List<String> = emptyList(),
+    val searching: Boolean = false,
+    val summary: ChatSummary? = null,
+    /** 가져온 GPT 대화에서만 찾은 결과 */
+    val chatOnly: Boolean = false,
+)
 
-data class DetailState(val rec: Rec, val related: List<Rec>)
+/** 검색 결과의 출처 고르기 */
+enum class Filter(val label: String) {
+    ALL("전체"), NOTES("메모·공유"), GPT("GPT"), CALENDAR("달력");
+
+    fun accepts(r: Result) = when (this) {
+        ALL -> true
+        NOTES -> r.recId != null && r.kind != Kind.CHAT
+        GPT -> r.kind == Kind.CHAT
+        CALENDAR -> r.recId == null
+    }
+}
+
+data class DetailState(
+    val rec: Rec,
+    val related: List<Rec>,
+    val previous: Rec? = null,
+    val next: Rec? = null,
+    val nearby: List<Result> = emptyList(),
+)
+
+data class ImportState(val running: Boolean = false, val report: GptImport.Report? = null, val message: String? = null)
+
+/** 넘길 수 있는 항목 하나. [text]가 실제로 보내는 글. */
+data class HandoffItem(val label: String, val text: String)
+
+data class HandoffState(
+    val items: List<HandoffItem>,
+    val checked: Set<Int>,
+    val instruction: String = Handoff.INSTRUCTION,
+    val back: Screen = Screen.Home,
+)
 
 data class StorageState(
     val records: Long = 0,
@@ -44,6 +92,7 @@ data class StorageState(
     val totalBytes: Long = 0,
     val progress: Float? = null,
     val report: Bench.Report? = null,
+    val chats: Long = 0,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -59,12 +108,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var storage by mutableStateOf(StorageState())
         private set
     var message by mutableStateOf<String?>(null)
+    var filter by mutableStateOf(Filter.ALL)
+    var importing by mutableStateOf(ImportState())
+        private set
+    var cleaning by mutableStateOf(false)
+        private set
+    var handoff by mutableStateOf<HandoffState?>(null)
 
+    private var importJob: Job? = null
     private var searchJob: Job? = null
     private var benchJob: Job? = null
 
     fun search(text: String = query, wait: Long = 0) {
         query = text
+        if (text.isBlank()) filter = Filter.ALL
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             delay(wait)
@@ -73,16 +130,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val state = withContext(Dispatchers.IO) {
                 val zone = ZoneId.systemDefault()
                 if (blank) {
-                    HomeState(store.recent().map { Result(it.id, it.ts, it.source, it.title, Search.snippet(it.body, emptyList()), 0) })
+                    // 가져온 대화가 많아도 메모가 밀려나지 않게 따로 가져와 합친다
+                    val recent = store.recent(chat = false) + store.recent(chat = true)
+                    HomeState(recent.sortedByDescending { it.ts }.map { Search.result(it) })
                 } else {
                     val today = LocalDate.now()
                     val parsed: Query = QueryParser.parse(text, today)
                     val (from, until) = Search.calendarRange(parsed, today, zone)
                     val events = CalendarRepo.events(getApplication(), from, until)
                     // 물음말만 있으면(키워드도 기간도 없음) 결과를 내지 않는다
-                    val results = if (parsed.keywords.isEmpty() && parsed.period == null) emptyList()
+                    val results = if (parsed.keywords.isEmpty() && parsed.period == null && !parsed.chat) emptyList()
                     else Search.run(store, events, parsed, zone)
-                    HomeState(results, parsed.keywords)
+                    HomeState(
+                        results,
+                        parsed.keywords,
+                        summary = Search.summary(store, results, parsed, zone),
+                        chatOnly = parsed.chat && results.all { it.kind == Kind.CHAT },
+                    )
                 }
             }
             home = state
@@ -93,8 +157,96 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Detail(id)
         if (detail?.rec?.id != id) detail = null
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) { store.get(id)?.let { DetailState(it, store.related(it)) } }
+            val loaded = withContext(Dispatchers.IO) { store.get(id)?.let(::detailOf) }
             if (loaded == null) screen = Screen.Home else detail = loaded
+        }
+    }
+
+    private fun detailOf(rec: Rec): DetailState {
+        val zone = ZoneId.systemDefault()
+        val (from, until) = Search.dayOf(rec.ts, zone)
+        // 하루 종일 일정은 UTC 기준이라 하루씩 넓혀 읽고 현지 날짜로 거른다
+        val events = CalendarRepo.events(getApplication(), from - 86_400_000, until + 86_400_000)
+        val (previous, next) = store.neighbors(rec)
+        return DetailState(rec, store.related(rec), previous, next, Search.nearby(store, events, rec, zone))
+    }
+
+    /** 고른 결과를 GPT에 넘기기 전 미리보기 화면으로. 앞의 [checked]개가 선택된 상태. 아직 아무것도 나가지 않는다. */
+    fun openHandoff(results: List<Result>, checked: Int = 10) {
+        val back = screen
+        viewModelScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                results.mapNotNull { r ->
+                    val body = if (r.recId == null) r.detail else store.get(r.recId)?.body ?: return@mapNotNull null
+                    val time = if (r.allDay) "하루 종일" else formatTime(r.ts.toTime())
+                    val head = "${formatDate(r.ts.toDate())} $time · ${r.source}"
+                    HandoffItem("$head\n${r.title}", "[$head] ${r.title}\n${body.take(Handoff.LIMIT + 1)}".trim())
+                }
+            }
+            handoff = HandoffState(items, items.indices.take(checked).toSet(), back = back)
+            screen = Screen.Handoff
+        }
+    }
+
+    fun openImport() {
+        if (!importing.running) importing = ImportState()
+        screen = Screen.Import
+    }
+
+    fun startImport(uri: Uri) {
+        if (importing.running || cleaning) return
+        importing = ImportState(running = true)
+        importJob = viewModelScope.launch {
+            var last = GptImport.Report()
+            val message = try {
+                withContext(Dispatchers.IO) {
+                    getApplication<App>().contentResolver.openInputStream(uri)!!.use { input ->
+                        GptImport.run(input, store) {
+                            last = it
+                            importing = importing.copy(report = it)
+                        }
+                    }
+                }
+                if (last.cut) "파일이 끝까지 읽히지 않아 일부만 가져왔어요. 파일을 다시 내려받아 한 번 더 가져와 주세요."
+                else if (last.found) "다 가져왔어요."
+                else "이 파일에서 GPT 대화를 찾지 못했어요. '데이터 내보내기'로 받은 zip인지 확인해 주세요."
+            } catch (e: CancellationException) {
+                importing = ImportState(report = last, message = "그만뒀어요. 지금까지 가져온 것은 남아 있어요.")
+                search()
+                throw e
+            } catch (e: SQLiteFullException) {
+                "저장 공간이 모자라서 멈췄어요."
+            } catch (e: Exception) {
+                "가져오지 못했어요. 파일을 다시 확인해 주세요."
+            } catch (e: OutOfMemoryError) {
+                "대화 하나가 너무 커서 멈췄어요."
+            }
+            importing = ImportState(report = last, message = message)
+            search()
+        }
+    }
+
+    fun cancelImport() {
+        importJob?.cancel()
+    }
+
+    /** 지운 글의 흔적 정리. [chats]면 가져온 GPT 대화를 먼저 모두 지운다. */
+    fun cleanUp(chats: Boolean) {
+        if (cleaning || importing.running) {
+            message = "가져오기가 끝난 뒤에 해 주세요."
+            return
+        }
+        cleaning = true
+        viewModelScope.launch {
+            val done = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (chats) store.deleteChats()
+                    store.purge()
+                }.isSuccess
+            }
+            cleaning = false
+            message = if (done) "정리했어요." else "정리를 마치지 못했어요. 남은 공간을 확인하고 다시 눌러 주세요."
+            refreshStorage()
         }
     }
 
@@ -116,7 +268,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val fresh = withContext(Dispatchers.IO) {
                 val (records, textBytes) = store.totals()
                 val fs = StatFs(getApplication<App>().filesDir.path)
-                StorageState(records, textBytes, store.fileSize(), fs.availableBytes, fs.totalBytes)
+                StorageState(records, textBytes, store.fileSize(), fs.availableBytes, fs.totalBytes, chats = store.chatCount())
             }
             storage = fresh.copy(progress = storage.progress, report = storage.report)
         }

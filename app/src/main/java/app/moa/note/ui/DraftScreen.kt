@@ -145,6 +145,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                 }
             } else {
                 CalendarChooser(draft)
+                ReminderChooser(draft)
             }
         }
     }
@@ -226,6 +227,36 @@ private fun CalendarChooser(draft: DraftViewModel) {
                     text = { Column { Text(c.name); Text(c.account, style = MaterialTheme.typography.bodySmall) } },
                     onClick = { draft.chooseCalendar(c.id); open = false },
                 )
+            }
+        }
+    }
+}
+
+private val reminders = listOf(
+    DraftViewModel.NO_REMINDER to "없음",
+    10 to "10분 전",
+    30 to "30분 전",
+    60 to "1시간 전",
+    24 * 60 to "하루 전",
+)
+
+@Composable
+private fun ReminderChooser(draft: DraftViewModel) {
+    if (draft.time == null) {
+        val on = draft.reminder != DraftViewModel.NO_REMINDER
+        BigButton(
+            if (on) "알림: 전날 오전 9시" else "알림: 없음",
+            { draft.chooseReminder(if (on) DraftViewModel.NO_REMINDER else 30) },
+            filled = false,
+        )
+        return
+    }
+    var open by rememberSaveable { mutableStateOf(false) }
+    Box {
+        BigButton("알림: ${reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"}", { open = true }, filled = false)
+        DropdownMenu(open, { open = false }) {
+            for ((minutes, label) in reminders) {
+                DropdownMenuItem(text = { Text(label) }, onClick = { draft.chooseReminder(minutes); open = false })
             }
         }
     }

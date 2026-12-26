@@ -1,6 +1,7 @@
 package app.moa.note
 
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -16,12 +17,17 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.moa.note.data.CalendarRepo
 import app.moa.note.data.Result
 import app.moa.note.ui.DetailScreen
 import app.moa.note.ui.DraftScreen
+import app.moa.note.ui.EXPORT_TYPES
+import app.moa.note.ui.HandoffScreen
+import app.moa.note.ui.ImportScreen
+import app.moa.note.ui.summaryText
 import app.moa.note.ui.HomeScreen
 import app.moa.note.ui.MoaTheme
 import app.moa.note.ui.StorageScreen
@@ -56,10 +62,20 @@ class MainActivity : ComponentActivity() {
                 val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
                     uri?.let(model::export)
                 }
+                val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    uri?.let(model::startImport)
+                }
+                val openResult = { r: Result ->
+                    stopSpeaking()
+                    if (r.recId != null) model.open(r.recId) else toast("${formatDate(r.ts.toDate())} · ${r.title}")
+                }
                 LaunchedEffect(model.message) {
                     model.message?.let { toast(it); model.message = null }
                 }
-                BackHandler(enabled = model.screen != Screen.Home && model.screen != Screen.Draft) { goHome() }
+                BackHandler(enabled = model.screen != Screen.Home && model.screen != Screen.Draft) {
+                    val from = model.handoff?.back
+                    if (model.screen == Screen.Handoff && from != null) model.screen = from else goHome()
+                }
 
                 when (val screen = model.screen) {
                     Screen.Home -> HomeScreen(
@@ -80,12 +96,13 @@ class MainActivity : ComponentActivity() {
                                 toast("이 휴대폰에서는 음성 입력을 쓸 수 없어요. 글자로 입력해 주세요.")
                             }
                         },
-                        onSpeak = { if (speaking) stopSpeaking() else speak(model.home.results) },
+                        onSpeak = { if (speaking) stopSpeaking() else speak(model.home, model.filter) },
+                        filter = model.filter,
+                        onFilter = { model.filter = it; stopSpeaking() },
+                        onHandoff = { stopSpeaking(); model.openHandoff(it) },
+                        onImport = model::openImport,
                         onAllowCalendar = { permission.launch(CalendarRepo.PERMISSIONS) },
-                        onOpen = { r ->
-                            stopSpeaking()
-                            if (r.recId != null) model.open(r.recId) else toast("${formatDate(r.ts.toDate())} · ${r.title}")
-                        },
+                        onOpen = openResult,
                         onMemo = {
                             draft.startNew("", "메모")
                             model.screen = Screen.Draft
@@ -93,21 +110,48 @@ class MainActivity : ComponentActivity() {
                         onStorage = { model.openStorage() },
                     )
 
-                    is Screen.Detail -> DetailScreen(
-                        state = model.detail,
+                    // 다른 기록으로 옮기면 스크롤과 펼침을 처음부터
+                    is Screen.Detail -> key(screen.id) {
+                        DetailScreen(
+                            state = model.detail,
+                            onBack = ::goHome,
+                            onDelete = { model.delete(screen.id) },
+                            onEdit = { rec ->
+                                draft.startEdit(rec.id, rec.title, rec.body)
+                                model.screen = Screen.Draft
+                            },
+                            onOpen = openResult,
+                            onHandoff = { results -> model.openHandoff(results, checked = 1) },
+                        )
+                    }
+
+                    Screen.Import -> ImportScreen(
+                        state = model.importing,
                         onBack = ::goHome,
-                        onDelete = { model.delete(screen.id) },
-                        onEdit = { rec ->
-                            draft.startEdit(rec.id, rec.title, rec.body)
-                            model.screen = Screen.Draft
+                        onPick = {
+                            try {
+                                pick.launch(EXPORT_TYPES)
+                            } catch (e: ActivityNotFoundException) {
+                                toast("파일을 고를 앱이 없어요")
+                            }
                         },
-                        onOpen = model::open,
+                        onCancel = model::cancelImport,
                     )
+
+                    Screen.Handoff -> model.handoff?.let { state ->
+                        HandoffScreen(
+                            state = state,
+                            toGpt = chatGptIntent("").resolveActivity(packageManager) != null,
+                            onChange = { model.handoff = it },
+                            onBack = { model.screen = state.back },
+                            onSend = ::send,
+                        )
+                    } ?: LaunchedEffect(Unit) { goHome() }
 
                     Screen.Draft -> {
                         LaunchedEffect(draft.savedId) {
                             val id = draft.savedId ?: return@LaunchedEffect
-                            toast("저장했어요")
+                            toast(draft.notice ?: "저장했어요")
                             if (draft.editId != null) model.open(id) else goHome()
                         }
                         DraftScreen(draft, onClose = {
@@ -121,6 +165,10 @@ class MainActivity : ComponentActivity() {
                         onBack = ::goHome,
                         onBench = model::startBench,
                         onCancel = model::cancelBench,
+                        cleaning = model.cleaning,
+                        onImport = model::openImport,
+                        onPurge = { model.cleanUp(chats = false) },
+                        onDeleteChats = { model.cleanUp(chats = true) },
                         onExport = {
                             try {
                                 export.launch("모아-기록-${LocalDate.now()}.md")
@@ -163,8 +211,29 @@ class MainActivity : ComponentActivity() {
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
-    private fun speak(results: List<Result>) {
-        val lines = results.take(5).map { "${formatDate(it.ts.toDate())}, ${it.source}. ${it.title}. ${it.snippet}" }
+    private fun chatGptIntent(text: String) = Intent(Intent.ACTION_SEND)
+        .setType("text/plain")
+        .setPackage("com.openai.chatgpt")
+        .putExtra(Intent.EXTRA_TEXT, text)
+
+    /** 미리보기 화면의 버튼을 눌렀을 때만 부른다. GPT 앱이 없으면 앱 고르기 창. */
+    private fun send(text: String) {
+        val direct = chatGptIntent(text)
+        val intent = if (direct.resolveActivity(packageManager) != null) direct
+        else Intent.createChooser(chatGptIntent(text).setPackage(null), "보낼 앱 고르기")
+            .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this, ShareActivity::class.java)))
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            toast("보낼 수 있는 앱이 없어요")
+        }
+    }
+
+    private fun speak(home: HomeState, chosen: Filter) {
+        val filter = if (home.chatOnly) Filter.ALL else chosen
+        val summary = home.summary?.takeIf { filter == Filter.ALL || filter == Filter.GPT }?.let(::summaryText)
+        val lines = listOfNotNull(summary) + home.results.filter(filter::accepts).take(5)
+            .map { "${formatDate(it.ts.toDate())}, ${it.source}. ${it.title}. ${it.snippet}" }
         if (lines.isEmpty()) return
         fun say() {
             val engine = tts ?: return

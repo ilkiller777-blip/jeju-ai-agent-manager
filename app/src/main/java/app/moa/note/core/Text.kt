@@ -57,7 +57,14 @@ object Grams {
     fun hashtags(s: String): Set<String> = hashtag.findAll(normalize(s)).map { it.value }.toSet()
 
     /** 색인에 넣을 문자열. 전화번호는 붙여 쓴 형태도 함께 넣는다. */
-    fun index(text: String): String = (words(text) + phones(text)).flatMap { of(it) }.joinToString(" ")
+    fun index(text: String): String {
+        // 긴 대화도 메모리를 적게 쓰도록 낱말 목록을 만들지 않고 이어 붙인다
+        val out = StringBuilder()
+        fun add(w: String) = of(w).forEach { if (out.isNotEmpty()) out.append(' '); out.append(it) }
+        word.findAll(normalize(text)).forEach { add(it.value) }
+        phones(text).forEach(::add)
+        return out.toString()
+    }
 
     /** FTS MATCH 식. 낱말 하나 = 이어지는 조각들. 한 글자는 앞부분 일치. */
     fun match(word: String): String {

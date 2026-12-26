@@ -1,6 +1,8 @@
 package app.moa.note.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,9 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -37,8 +40,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.moa.note.Filter
 import app.moa.note.HomeState
 import app.moa.note.R
+import app.moa.note.data.ChatSummary
 import app.moa.note.data.Result
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,6 +60,10 @@ fun HomeScreen(
     onOpen: (Result) -> Unit,
     onMemo: () -> Unit,
     onStorage: () -> Unit,
+    filter: Filter,
+    onFilter: (Filter) -> Unit,
+    onHandoff: (List<Result>) -> Unit,
+    onImport: () -> Unit,
 ) {
     val searching = query.isNotBlank()
     Scaffold(
@@ -105,15 +114,41 @@ fun HomeScreen(
                     BigButton("달력도 함께 찾기 (권한 허용)", onAllowCalendar, filled = false)
                 }
                 if (state.results.isEmpty()) {
-                    if (!state.searching) item { Empty(searching) }
+                    if (!state.searching) {
+                        item { Empty(searching) }
+                        if (!searching) item { BigButton("GPT 대화 가져오기", onImport, filled = false) }
+                    }
                 } else if (searching) {
-                    item {
-                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                            Text("${state.results.size}건 찾았어요", style = MaterialTheme.typography.titleMedium)
-                            FilledTonalButton(onSpeak, Modifier.heightIn(min = 48.dp)) { Text(if (speaking) "그만 읽기" else "읽어주기") }
+                    // 대화에서만 찾은 결과는 출처를 고를 것이 없다
+                    val filter = if (state.chatOnly) Filter.ALL else filter
+                    val shown = state.results.filter(filter::accepts)
+                    if (!state.chatOnly) item {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                            for (f in Filter.entries) {
+                                FilterChip(
+                                    selected = f == filter,
+                                    onClick = { onFilter(f) },
+                                    label = { Text(f.label, style = MaterialTheme.typography.titleSmall) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
                         }
                     }
-                    for (r in state.results) item { ResultCard(r, state.keywords, showDate = true, onOpen) }
+                    val summary = state.summary
+                    if (summary != null && (filter == Filter.ALL || filter == Filter.GPT)) item { SummaryCard(summary) }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                if (shown.isEmpty()) "이 출처에는 없어요" else "${shown.size}건 보여드려요",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            if (shown.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                BigButton(if (speaking) "그만 읽기" else "읽어주기", onSpeak, Modifier.weight(1f), filled = false)
+                                BigButton("GPT에게 넘기기", { onHandoff(shown) }, Modifier.weight(1f), filled = false)
+                            }
+                        }
+                    }
+                    for (r in shown) item { ResultCard(r, state.keywords, showDate = true, onOpen) }
                 } else {
                     for ((date, group) in state.results.groupBy { it.ts.toDate() }) {
                         item {
@@ -132,6 +167,22 @@ fun HomeScreen(
     }
 }
 
+fun summaryText(s: ChatSummary): String {
+    fun at(ts: Long) = "${formatDate(ts.toDate())} ${formatTime(ts.toTime())}"
+    val note = if (s.anyWord) "낱말이 모두 든 질문은 없어서, 하나라도 든 질문을 셌어요.\n" else ""
+    return "${note}GPT에게 ${s.count}번 물어보셨어요.\n처음: ${at(s.first)}\n가장 최근: ${at(s.last)}"
+}
+
+@Composable
+private fun SummaryCard(summary: ChatSummary) {
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    ) {
+        Text(summaryText(summary), Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
+    }
+}
+
 @Composable
 private fun Empty(searching: Boolean) {
     Text(
@@ -143,7 +194,7 @@ private fun Empty(searching: Boolean) {
 }
 
 @Composable
-private fun ResultCard(r: Result, keywords: List<String>, showDate: Boolean, onOpen: (Result) -> Unit) {
+fun ResultCard(r: Result, keywords: List<String>, showDate: Boolean, onOpen: (Result) -> Unit) {
     val time = if (r.allDay) "하루 종일" else formatTime(r.ts.toTime())
     val date = if (showDate) "${formatDate(r.ts.toDate())} " else ""
     Card(Modifier.fillMaxWidth().clickable { onOpen(r) }) {

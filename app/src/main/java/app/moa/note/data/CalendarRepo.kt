@@ -9,6 +9,7 @@ import android.provider.CalendarContract
 import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
 import android.provider.CalendarContract.Instances
+import android.provider.CalendarContract.Reminders
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -56,8 +57,8 @@ object CalendarRepo {
         }.orEmpty()
     }
 
-    /** 사용자가 확인 버튼을 눌렀을 때만 부른다. */
-    fun insert(context: Context, calendarId: Long, title: String, description: String, times: EventTimes): Boolean {
+    /** 사용자가 확인 버튼을 눌렀을 때만 부른다. 만든 일정의 id, 실패하면 null. */
+    fun insert(context: Context, calendarId: Long, title: String, description: String, times: EventTimes): Long? {
         val values = ContentValues().apply {
             put(Events.CALENDAR_ID, calendarId)
             put(Events.TITLE, title)
@@ -67,8 +68,22 @@ object CalendarRepo {
             put(Events.EVENT_TIMEZONE, times.zone)
             put(Events.ALL_DAY, if (times.allDay) 1 else 0)
         }
-        return runCatching { context.contentResolver.insert(Events.CONTENT_URI, values) != null }.getOrDefault(false)
+        return runCatching { context.contentResolver.insert(Events.CONTENT_URI, values)?.let(ContentUris::parseId) }.getOrNull()
     }
+
+    fun addReminder(context: Context, eventId: Long, minutes: Int): Boolean {
+        val values = ContentValues().apply {
+            put(Reminders.EVENT_ID, eventId)
+            put(Reminders.MINUTES, minutes)
+            put(Reminders.METHOD, Reminders.METHOD_ALERT)
+        }
+        return runCatching { context.contentResolver.insert(Reminders.CONTENT_URI, values) != null }.getOrDefault(false)
+    }
+
+    /** 방금 만든 일정을 되돌린다. */
+    fun delete(context: Context, eventId: Long): Boolean = runCatching {
+        context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, eventId), null, null) > 0
+    }.getOrDefault(false)
 
     fun events(context: Context, from: Long, until: Long): List<CalEvent> {
         if (!canRead(context)) return emptyList()

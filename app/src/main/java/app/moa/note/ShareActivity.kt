@@ -24,7 +24,7 @@ class ShareActivity : ComponentActivity() {
             MoaTheme {
                 LaunchedEffect(draft.savedId) {
                     if (draft.savedId != null) {
-                        Toast.makeText(applicationContext, "저장했어요", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, draft.notice ?: "저장했어요", if (draft.notice == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
                         finishAndRemoveTask()
                     }
                 }
@@ -48,6 +48,7 @@ class ShareActivity : ComponentActivity() {
         }
         val from = when (referrer?.host) {
             "com.kakao.talk" -> "카카오톡"
+            "com.openai.chatgpt" -> "GPT"
             "com.samsung.android.messaging", "com.google.android.apps.messaging" -> "문자"
             else -> "공유"
         }

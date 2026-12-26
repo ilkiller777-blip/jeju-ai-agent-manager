@@ -3,6 +3,7 @@ package app.moa.note
 import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -53,6 +54,17 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
     var savedId by mutableStateOf<Long?>(null)
         private set
     var message by mutableStateOf<String?>(null)
+    /** 저장은 됐지만 알려야 할 것(알림 실패) */
+    var notice: String? = null
+        private set
+    /** 일정 몇 분 전에 알릴지. [NO_REMINDER]면 알림 없음. 마지막 선택을 기억한다. */
+    var reminder by mutableIntStateOf(prefs.getInt("reminder", 30))
+        private set
+
+    fun chooseReminder(minutes: Int) {
+        reminder = minutes
+        prefs.edit().putInt("reminder", minutes).apply()
+    }
 
     val started: Boolean get() = saved["started"] ?: false
     val dirty: Boolean get() = text.trim() != original.trim()
@@ -95,6 +107,9 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         saving = false
         savedId = null
         message = null
+        notice = null
+        saved["inCalendar"] = false
+        reminder = prefs.getInt("reminder", 30)
         title = ""
         date = null
         time = null
@@ -168,15 +183,30 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         val name = title.trim().ifEmpty { body.trim().lineSequence().first().take(40) }
         val id = editId
         val app = getApplication<App>()
+        val minutes = if (at == null && reminder != NO_REMINDER) ALL_DAY_REMINDER else reminder
+        notice = null
         saveJob = viewModelScope.launch {
+            var failure = "저장하지 못했어요. 저장 공간을 확인해 주세요."
+            var warning: String? = null
             val result = withContext(Dispatchers.IO) {
+                var eventId: Long? = null
                 runCatching {
                     if (id != null) return@runCatching app.store.edit(id, name, body)
                     var stored = body
                     if (toCalendar) {
                         val times = CalendarRepo.times(day!!, at, ZoneId.systemDefault())
-                        if (!CalendarRepo.insert(app, calendar!!, name, body, times)) return@runCatching null
-                        prefs.edit().putLong("calendar", calendar).apply()
+                        // 앞선 시도에서 이미 달력에 들어갔으면 다시 넣지 않는다
+                        if (saved.get<Boolean>("inCalendar") != true) {
+                            eventId = CalendarRepo.insert(app, calendar!!, name, body, times)
+                            if (eventId == null) {
+                                failure = "달력에 넣지 못했어요. 다른 달력을 골라 보세요."
+                                return@runCatching null
+                            }
+                            if (minutes != NO_REMINDER && !CalendarRepo.addReminder(app, eventId!!, minutes)) {
+                                warning = "일정은 저장했지만 알림은 넣지 못했어요."
+                            }
+                            prefs.edit().putLong("calendar", calendar).apply()
+                        }
                         stored = "$body\n\n[일정] ${formatDate(day)} ${at?.let(::formatTime) ?: "하루 종일"}"
                     }
                     val kind = when {
@@ -185,14 +215,30 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                         else -> Kind.SHARE
                     }
                     app.store.insert(System.currentTimeMillis(), kind, name, source, stored)
-                }.getOrNull()
+                }.getOrElse {
+                    // 기록을 저장하지 못했으면 방금 만든 일정을 되돌려, 다시 눌러도 두 번 생기지 않게 한다
+                    eventId?.let { created ->
+                        if (!CalendarRepo.delete(app, created)) {
+                            saved["inCalendar"] = true
+                            failure = "달력에는 넣었지만 기록은 저장하지 못했어요. 저장 공간을 확인해 주세요."
+                        }
+                    }
+                    null
+                }
             }
             if (result == null) {
                 saving = false
-                message = if (toCalendar) "달력에 넣지 못했어요. 다른 달력을 골라 보세요." else "저장하지 못했어요. 저장 공간을 확인해 주세요."
+                message = failure
             } else {
+                notice = warning
                 savedId = result
             }
         }
+    }
+
+    companion object {
+        const val NO_REMINDER = -1
+        /** 하루 종일 일정은 그날 0시 기준이라, 한밤에 울리지 않게 전날 오전 9시로 한다. */
+        const val ALL_DAY_REMINDER = 15 * 60
     }
 }

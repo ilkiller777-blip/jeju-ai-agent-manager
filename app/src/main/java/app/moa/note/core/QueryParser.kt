@@ -7,7 +7,8 @@ import java.time.temporal.TemporalAdjusters
 /** [from] 이상 [until] 미만 */
 data class Period(val from: LocalDate, val until: LocalDate)
 
-data class Query(val keywords: List<String>, val period: Period?)
+/** [chat]이면 가져온 GPT 대화에서만 찾는다. [gptNamed]는 GPT를 직접 말한 경우. */
+data class Query(val keywords: List<String>, val period: Period?, val chat: Boolean = false, val gptNamed: Boolean = false)
 
 object QueryParser {
     private const val TAIL = "(?:에서|에는|에|의|부터|까지|에도|은|는|도)?"
@@ -17,6 +18,14 @@ object QueryParser {
             "지난\\s*달|저번\\s*달|이번\\s*달|다음\\s*달|올해|작년)$TAIL",
     )
     private val month = Regex("(?<!\\d)(?:(올해|작년)\\s*)?(1[0-2]|[1-9])\\s*월(?!요)(?:\\s*([0-3]?\\d)\\s*일)?$TAIL")
+
+    private const val GPT = "(?:(?:챗|chat)\\s*)?(?:gpt|지피티)"
+    private val gpt = Regex(GPT)
+    private val gptTarget = Regex("$GPT\\s*(?:에게|한테|에)")
+    private val gptWord = Regex("$GPT(?:에게서|에게|한테서|한테|에서|에|으로|로|랑|하고|은|는|이|가|을|를)?(?:는|도)?")
+    private val asked = Regex("물어\\s*[봤본보]|질문\\s*(?:했|한|하였)")
+    private val otherPerson = Regex("[가-힣]+(?:에게|한테)")
+    private val askWords = Regex("물어.*|여쭤.*|질문.{0,4}|대화.{0,2}|처음.{0,2}|최근.{0,2}|마지막.{0,3}|가장|번|예전.{0,2}|전에|지난번.{0,2}")
 
     private val fillers = setOf(
         "얘기", "이야기", "말", "내용", "관련", "관련된", "대한", "대해", "대해서", "것", "거", "걸", "건", "게", "좀", "그", "저", "이",
@@ -75,13 +84,18 @@ object QueryParser {
             }
         }
 
+        val named = gpt.containsMatchIn(text)
+        val chat = gptTarget.containsMatchIn(text) ||
+            (asked.containsMatchIn(text) && (named || !otherPerson.containsMatchIn(text)))
+        if (chat) text = gptWord.replace(text, " ")
+
         val keywords = Grams.words(text)
-            .filterNot(::isFiller)
+            .filterNot { isFiller(it) || (chat && askWords.matches(it)) }
             .map { stripEnding(stripParticle(it)) }
             .filterNot(::isFiller)
             .distinct()
             .take(8)
-        return Query(keywords, period)
+        return Query(keywords, period, chat, chat && named)
     }
 
     private fun periodOf(word: String, today: LocalDate): Period {
