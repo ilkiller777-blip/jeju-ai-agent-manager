@@ -1,0 +1,232 @@
+package app.moa.note.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimeInput
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import app.moa.note.DraftViewModel
+import app.moa.note.data.CalendarRepo
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneOffset
+
+/** 공유 확인, 새 메모, 고치기에 함께 쓰는 화면. */
+@Composable
+fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val editing = draft.editId != null
+    var askDiscard by rememberSaveable { mutableStateOf(false) }
+    var denied by rememberSaveable { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        // 권한만 받는다. 달력에 넣는 것은 사용자가 버튼을 다시 눌렀을 때.
+        denied = !CalendarRepo.canUse(context)
+        draft.refreshCalendars()
+    }
+
+    // 메모·고치기에서 실수로 나가면 글이 사라지지 않게 한 번 묻는다
+    val close = { if (draft.source != "메모" && !editing) onClose() else if (draft.dirty) askDiscard = true else onClose() }
+    BackHandler { close() }
+
+    val date = draft.date
+    var canUse by remember { mutableStateOf(CalendarRepo.canUse(context)) }
+    // 설정에서 권한을 바꾸고 돌아온 경우도 반영
+    LifecycleResumeEffect(Unit) {
+        canUse = CalendarRepo.canUse(context)
+        draft.refreshCalendars()
+        onPauseOrDispose {}
+    }
+    val ready = !draft.saving && draft.savedId == null && draft.text.isNotBlank()
+
+    Page(
+        title = when {
+            editing -> "고치기"
+            draft.source == "메모" -> "새 메모"
+            else -> "저장할까요?"
+        },
+        onBack = close,
+        backText = "← 취소",
+        bottom = {
+            Surface(tonalElevation = 3.dp) {
+                Column(
+                    Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    draft.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (!editing && date != null) {
+                        BigButton(
+                            "달력에 넣고 저장",
+                            {
+                                if (!canUse) permission.launch(CalendarRepo.PERMISSIONS) else draft.save(toCalendar = true)
+                            },
+                            enabled = ready && (!canUse || draft.calendarId != null),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BigButton(
+                            "취소",
+                            close,
+                            Modifier.weight(1f),
+                            filled = false,
+                        )
+                        BigButton(
+                            if (editing) "저장" else "메모만 저장",
+                            { draft.save(toCalendar = false) },
+                            Modifier.weight(2f),
+                            enabled = ready,
+                            filled = editing || date == null,
+                        )
+                    }
+                }
+            }
+        },
+    ) {
+        OutlinedTextField(
+            value = draft.text,
+            onValueChange = draft::changeText,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("내용") },
+            textStyle = MaterialTheme.typography.bodyLarge,
+            minLines = 3,
+            maxLines = if (editing) Int.MAX_VALUE else 8,
+        )
+        OutlinedTextField(
+            value = draft.title,
+            onValueChange = draft::changeTitle,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("제목") },
+            singleLine = true,
+        )
+        if (!editing) WhenSection(draft)
+        if (!editing && date != null) {
+            if (!canUse) {
+                Text("'달력에 넣고 저장'을 누르면 달력 사용을 허용할지 먼저 물어봐요.", style = MaterialTheme.typography.bodyLarge)
+                if (denied) {
+                    Text("허용하지 않아도 메모는 저장할 수 있어요. 창이 안 뜨면 설정에서 켜 주세요.")
+                    TextButton({
+                        context.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+                        )
+                    }) { Text("휴대폰 설정 열기") }
+                }
+            } else {
+                CalendarChooser(draft)
+            }
+        }
+    }
+
+    if (askDiscard) {
+        AlertDialog(
+            onDismissRequest = { askDiscard = false },
+            title = { Text("저장하지 않고 나갈까요?") },
+            confirmButton = { TextButton({ askDiscard = false; onClose() }) { Text("나가기") } },
+            dismissButton = { TextButton({ askDiscard = false }) { Text("계속 쓰기") } },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WhenSection(draft: DraftViewModel) {
+    var pickDate by rememberSaveable { mutableStateOf(false) }
+    var pickTime by rememberSaveable { mutableStateOf(false) }
+    val date = draft.date
+    val time = draft.time
+
+    if (date == null) {
+        BigButton("날짜 넣기", { pickDate = true }, filled = false)
+    } else {
+        BigButton("날짜: ${formatDate(date)}", { pickDate = true }, filled = false)
+        BigButton("시간: ${time?.let(::formatTime) ?: "하루 종일"}", { pickTime = true }, filled = false)
+        TextButton({ draft.pickDate(null) }, Modifier.heightIn(min = 48.dp)) { Text("날짜 빼기") }
+    }
+
+    if (pickDate) {
+        val state = rememberDatePickerState(
+            initialSelectedDateMillis = (date ?: LocalDate.now()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+        )
+        DatePickerDialog(
+            onDismissRequest = { pickDate = false },
+            confirmButton = {
+                TextButton({
+                    state.selectedDateMillis?.let { draft.pickDate(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) }
+                    pickDate = false
+                }) { Text("확인") }
+            },
+            dismissButton = { TextButton({ pickDate = false }) { Text("취소") } },
+        ) { DatePicker(state) }
+    }
+
+    if (pickTime) {
+        val state = rememberTimePickerState(time?.hour ?: 9, time?.minute ?: 0, is24Hour = false)
+        AlertDialog(
+            onDismissRequest = { pickTime = false },
+            title = { Text("시간") },
+            text = {
+                Column {
+                    TimeInput(state)
+                    TextButton({ draft.pickTime(null); pickTime = false }) { Text("하루 종일로") }
+                }
+            },
+            confirmButton = {
+                TextButton({ draft.pickTime(LocalTime.of(state.hour, state.minute)); pickTime = false }) { Text("확인") }
+            },
+            dismissButton = { TextButton({ pickTime = false }) { Text("취소") } },
+        )
+    }
+}
+
+@Composable
+private fun CalendarChooser(draft: DraftViewModel) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val chosen = draft.calendars.firstOrNull { it.id == draft.calendarId }
+    if (chosen == null) {
+        Text("쓸 수 있는 달력이 없어요. 달력 앱에서 계정을 먼저 확인해 주세요.")
+        return
+    }
+    Box {
+        BigButton("넣을 달력: ${chosen.name}", { open = true }, filled = false)
+        DropdownMenu(open, { open = false }) {
+            for (c in draft.calendars) {
+                DropdownMenuItem(
+                    text = { Column { Text(c.name); Text(c.account, style = MaterialTheme.typography.bodySmall) } },
+                    onClick = { draft.chooseCalendar(c.id); open = false },
+                )
+            }
+        }
+    }
+}
