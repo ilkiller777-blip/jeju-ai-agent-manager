@@ -2,6 +2,7 @@ package app.moa.note.data
 
 import app.moa.note.core.Grams
 import app.moa.note.core.Query
+import app.moa.note.core.Talk
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -37,9 +38,14 @@ object Search {
     fun run(store: Store, events: List<CalEvent>, query: Query, zone: ZoneId): List<Result> {
         val from = query.period?.from?.millis(zone)
         val until = query.period?.until?.millis(zone)
-        fun records(chat: Boolean) = store.search(query.keywords, from, until, chat = chat).map {
-            result(it.rec, snippet(it.rec.body, query.keywords), it.matched)
-        }
+        fun records(chat: Boolean?, voice: Boolean = false) =
+            store.search(query.keywords, from, until, chat = chat, voice = voice).map {
+                val rec = it.rec
+                val text = if (rec.kind == Kind.VOICE) Talk.around(rec.body, query.keywords) else snippet(rec.body, query.keywords)
+                result(rec, text, it.matched)
+            }
+        // "통화 때" 같은 말이 있으면 통화·대화 기록만. 거기 없으면 전체에서 찾는다
+        if (query.voice) records(null, voice = true).let { if (it.isNotEmpty()) return it.sortedWith(order) }
         if (query.chat) {
             val chats = records(true)
             // "물어봤"만으로 거른 경우, 대화에 없으면 전체에서 찾는다

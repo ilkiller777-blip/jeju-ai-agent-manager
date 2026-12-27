@@ -17,7 +17,7 @@ import java.time.ZoneOffset
 
 data class CalendarInfo(val id: Long, val name: String, val account: String)
 
-data class CalEvent(val title: String, val detail: String, val begin: Long, val allDay: Boolean)
+data class CalEvent(val title: String, val detail: String, val begin: Long, val allDay: Boolean, val end: Long = begin)
 
 data class EventTimes(val start: Long, val end: Long, val zone: String, val allDay: Boolean)
 
@@ -94,7 +94,7 @@ object CalendarRepo {
         return runCatching {
             context.contentResolver.query(
                 uri,
-                arrayOf(Instances.TITLE, Instances.DESCRIPTION, Instances.EVENT_LOCATION, Instances.BEGIN, Instances.ALL_DAY),
+                arrayOf(Instances.TITLE, Instances.DESCRIPTION, Instances.EVENT_LOCATION, Instances.BEGIN, Instances.ALL_DAY, Instances.END),
                 "${CalendarContract.Calendars.VISIBLE} = 1",
                 null,
                 "${Instances.BEGIN} DESC",
@@ -102,7 +102,7 @@ object CalendarRepo {
                 buildList {
                     while (c.moveToNext()) {
                         val detail = listOfNotNull(c.getString(2), c.getString(1)).filter { it.isNotBlank() }.joinToString("\n")
-                        add(CalEvent(c.getString(0).orEmpty(), detail, c.getLong(3), c.getInt(4) == 1))
+                        add(CalEvent(c.getString(0).orEmpty(), detail, c.getLong(3), c.getInt(4) == 1, c.getLong(5)))
                     }
                 }
             }.orEmpty()

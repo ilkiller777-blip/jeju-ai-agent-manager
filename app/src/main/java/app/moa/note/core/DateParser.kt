@@ -7,8 +7,11 @@ import java.time.LocalTime
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
-/** [span]은 원문에서 날짜·시각으로 읽은 부분(날짜와 시각이 떨어져 있으면 둘을 모두 감싼 범위). */
-data class ParsedDate(val date: LocalDate, val time: LocalTime?, val span: IntRange)
+/**
+ * [span]은 원문에서 날짜·시각으로 읽은 부분(날짜와 시각이 떨어져 있으면 둘을 모두 감싼 범위).
+ * [dated]는 날짜를 직접 말했는지(시각만 말하면 false).
+ */
+data class ParsedDate(val date: LocalDate, val time: LocalTime?, val span: IntRange, val dated: Boolean)
 
 object DateParser {
     private const val WEEKDAYS = "월화수목금토일"
@@ -29,6 +32,20 @@ object DateParser {
     }
 
     private fun weekday(c: String): DayOfWeek = DayOfWeek.of(WEEKDAYS.indexOf(c) + 1)
+
+    /** 말로 적은 수: "세 시", "십오 분", "사흘 뒤" */
+    private val hours = listOf("한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "열한", "열두")
+    private val dayCounts = mapOf("하루" to 1L, "이틀" to 2L, "사흘" to 3L, "나흘" to 4L, "닷새" to 5L, "엿새" to 6L, "열흘" to 10L, "보름" to 15L)
+    private const val SINO = "[일이삼사오육칠팔구십]"
+
+    /** 1~99. "이십일" → 21. 수로 읽히지 않으면 null. */
+    private fun sino(s: String): Int? {
+        val m = Regex("(?:([이삼사오육칠팔구])?(십))?([일이삼사오육칠팔구])?").matchEntire(s) ?: return null
+        fun digit(c: String) = "일이삼사오육칠팔구".indexOf(c) + 1
+        val tens = if (m.groupValues[2].isEmpty()) 0 else if (m.groupValues[1].isEmpty()) 1 else digit(m.groupValues[1])
+        val ones = if (m.groupValues[3].isEmpty()) 0 else digit(m.groupValues[3])
+        return (tens * 10 + ones).takeIf { it > 0 }
+    }
 
     private val dateRules: List<Pair<Regex, Rule<LocalDate>>> = listOf(
         Regex("""(?<![\d-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\d-])""") to Rule { m, _ ->
@@ -60,6 +77,14 @@ object DateParser {
         Regex("""(?<![\d.,-])(\d{1,3})\s*(일|주일|주)\s*(?:뒤|후)""") to Rule { m, now ->
             val n = m.int(1).toLong()
             now.toLocalDate().plusDays(if (m.groupValues[2] == "일") n else n * 7)
+        },
+        Regex("""(?<![가-힣])(유|시|$SINO{1,2})월\s*($SINO{1,3})\s*일(?!\s*(?:간|동안))""") to Rule { m, now ->
+            val month = when (m.groupValues[1]) { "유" -> 6; "시" -> 10; else -> sino(m.groupValues[1]) }
+            val day = sino(m.groupValues[2])
+            if (month == null || day == null) null else yearless(month, day, now.toLocalDate())
+        },
+        Regex("""(?<![가-힣])(하루|이틀|사흘|나흘|닷새|엿새|열흘|보름)\s*(?:뒤|후|있다가)""") to Rule { m, now ->
+            now.toLocalDate().plusDays(dayCounts.getValue(m.groupValues[1]))
         },
         Regex("""(?<![가-힣])일주일\s*(?:뒤|후)""") to Rule { _, now -> now.toLocalDate().plusDays(7) },
         Regex("""(?<![가-힣])(내일\s*모레|오늘|내일|모레|글피|어제)""") to Rule { m, now ->
@@ -111,6 +136,14 @@ object DateParser {
             val minute = if (m.groupValues[4].isNotEmpty()) 30 else m.groupValues[3].toIntOrNull() ?: 0
             clock(m.groupValues[1], m.int(2), minute)
         },
+        // "네 시작할게요"의 "네 시"를 읽지 않도록 뒤에 올 수 있는 말을 정해 둔다
+        Regex(
+            """(?:$AMPM\s*|(?<![가-힣]))(열한|열두|열|한|두|세|네|다섯|여섯|일곱|여덟|아홉)\s*시""" +
+                """(?=\s|$|[.,!?~]|에|쯤|까지|부터|반|이|가|는|로|정도|경|요|면|인|$SINO)(?:\s*($SINO{1,3})\s*분|\s*(반)(?![가-힣]*장))?""",
+        ) to Rule { m, _ ->
+            val minute = if (m.groupValues[4].isNotEmpty()) 30 else if (m.groupValues[3].isEmpty()) 0 else sino(m.groupValues[3])
+            minute?.let { clock(m.groupValues[1], hours.indexOf(m.groupValues[2]) + 1, it) }
+        },
         Regex("""(?:$AMPM\s*)?(?<![\d:.])(\d{1,2}):(\d{2})(?![\d:])""") to Rule { m, _ ->
             // "07:00"처럼 0으로 시작하면 24시간 표기로 본다
             clock(m.groupValues[1], m.int(2), m.int(3), literal24 = m.groupValues[2].startsWith("0"))
@@ -136,7 +169,7 @@ object DateParser {
             if (today.atTime(it.value).isBefore(now)) today.plusDays(1) else today
         } ?: return null
         val ranges = listOfNotNull(d?.range, t?.range)
-        return ParsedDate(date, t?.value, ranges.minOf { it.first }..ranges.maxOf { it.last })
+        return ParsedDate(date, t?.value, ranges.minOf { it.first }..ranges.maxOf { it.last }, d != null)
     }
 
     /** 일정 제목 제안: 날짜·시각 부분을 뺀 첫 줄. */

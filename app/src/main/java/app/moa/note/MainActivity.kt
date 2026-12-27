@@ -1,5 +1,6 @@
 package app.moa.note
 
+import android.appwidget.AppWidgetManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
@@ -33,6 +34,7 @@ import app.moa.note.ui.MoaTheme
 import app.moa.note.ui.StorageScreen
 import app.moa.note.ui.formatDate
 import app.moa.note.ui.toDate
+import app.moa.note.widget.MoaWidget
 import java.time.LocalDate
 import java.util.Locale
 
@@ -43,12 +45,17 @@ class MainActivity : ComponentActivity() {
     private var tts: TextToSpeech? = null
     private var speaking by mutableStateOf(false)
     private var calendarAllowed by mutableStateOf(true)
+    private var request by mutableStateOf<String?>(null)
+    private var focusSearch by mutableStateOf(0)
+    private var hideTitles by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // 앱이 꺼졌다 다시 켜진 경우, 작성 중이던 글이 있으면 그 화면으로
         if (savedInstanceState?.getBoolean("drafting") == true && draft.started) model.screen = Screen.Draft
+        hideTitles = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(MoaWidget.HIDE_TITLES, false)
+        if (savedInstanceState == null) handle(intent)
         setContent {
             MoaTheme {
                 val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -57,6 +64,7 @@ class MainActivity : ComponentActivity() {
                 val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                     calendarAllowed = CalendarRepo.canRead(this)
                     if (!calendarAllowed) toast("달력 권한이 없어 달력은 빼고 찾아요")
+                    MoaWidget.refresh(this)
                     model.search()
                 }
                 val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
@@ -67,10 +75,20 @@ class MainActivity : ComponentActivity() {
                 }
                 val openResult = { r: Result ->
                     stopSpeaking()
-                    if (r.recId != null) model.open(r.recId) else toast("${formatDate(r.ts.toDate())} · ${r.title}")
+                    if (r.recId != null) {
+                        val words = if (model.screen == Screen.Home && model.query.isNotBlank()) model.home.keywords else emptyList()
+                        model.open(r.recId, words)
+                    } else toast("${formatDate(r.ts.toDate())} · ${r.title}")
                 }
                 LaunchedEffect(model.message) {
                     model.message?.let { toast(it); model.message = null }
+                }
+                LaunchedEffect(request) {
+                    when (request) {
+                        MoaWidget.ACTION_CALENDAR -> permission.launch(CalendarRepo.PERMISSIONS)
+                        MoaWidget.ACTION_FIND -> focusSearch++
+                    }
+                    request = null
                 }
                 BackHandler(enabled = model.screen != Screen.Home && model.screen != Screen.Draft) {
                     val from = model.handoff?.back
@@ -85,11 +103,7 @@ class MainActivity : ComponentActivity() {
                         showCalendarButton = !calendarAllowed,
                         onQuery = { model.search(it, wait = 300) },
                         onMic = {
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
-                                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "무엇을 찾을까요?")
+                            val intent = speechIntent("무엇을 찾을까요?")
                             try {
                                 voice.launch(intent)
                             } catch (e: ActivityNotFoundException) {
@@ -100,7 +114,11 @@ class MainActivity : ComponentActivity() {
                         filter = model.filter,
                         onFilter = { model.filter = it; stopSpeaking() },
                         onHandoff = { stopSpeaking(); model.openHandoff(it) },
-                        onImport = model::openImport,
+                        onSchedule = { startActivity(Intent(this, SpeakActivity::class.java)) },
+                        onPin = ::pinWidget,
+                        focusSearch = focusSearch,
+                        timeOrder = model.timeOrder,
+                        onTimeOrder = { model.timeOrder = it; stopSpeaking() },
                         onAllowCalendar = { permission.launch(CalendarRepo.PERMISSIONS) },
                         onOpen = openResult,
                         onMemo = {
@@ -167,6 +185,11 @@ class MainActivity : ComponentActivity() {
                         onCancel = model::cancelBench,
                         cleaning = model.cleaning,
                         onImport = model::openImport,
+                        hideTitles = hideTitles,
+                        onHideTitles = ::hideTitles,
+                        onPin = ::pinWidget,
+                        showCalendarButton = !calendarAllowed,
+                        onAllowCalendar = { permission.launch(CalendarRepo.PERMISSIONS) },
                         onPurge = { model.cleanUp(chats = false) },
                         onDeleteChats = { model.cleanUp(chats = true) },
                         onExport = {
@@ -182,6 +205,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+    }
+
+    /** 위젯에서 누른 버튼. 쓰던 글이 있으면 지우지 않고 그 화면에 둔다. */
+    private fun handle(intent: Intent) {
+        val action = intent.action?.takeIf { it.startsWith("app.moa.note.") } ?: return
+        if (model.screen == Screen.Draft && draft.dirty) return
+        if (action == MoaWidget.ACTION_MEMO) {
+            draft.startNew("", "메모")
+            model.screen = Screen.Draft
+        } else {
+            goHome()
+            request = action
+        }
+    }
+
+    private fun hideTitles(hide: Boolean) {
+        hideTitles = hide
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean(MoaWidget.HIDE_TITLES, hide).apply()
+        MoaWidget.refresh(this)
+    }
+
+    private fun pinWidget() {
+        val manager = AppWidgetManager.getInstance(this)
+        val asked = manager.isRequestPinAppWidgetSupported &&
+            manager.requestPinAppWidget(ComponentName(this, MoaWidget::class.java), null, null)
+        if (!asked) toast("홈 화면의 빈 곳을 길게 누르고 '위젯'에서 '모아'를 골라 주세요.")
+    }
+
     override fun onResume() {
         super.onResume()
         calendarAllowed = CalendarRepo.canRead(this)
@@ -195,6 +249,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         stopSpeaking()
+        MoaWidget.refresh(this)
         super.onStop()
     }
 

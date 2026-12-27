@@ -54,11 +54,12 @@ data class HomeState(
 
 /** 검색 결과의 출처 고르기 */
 enum class Filter(val label: String) {
-    ALL("전체"), NOTES("메모·공유"), GPT("GPT"), CALENDAR("달력");
+    ALL("전체"), NOTES("메모·공유"), VOICE("통화·대화"), GPT("GPT"), CALENDAR("달력");
 
     fun accepts(r: Result) = when (this) {
         ALL -> true
-        NOTES -> r.recId != null && r.kind != Kind.CHAT
+        NOTES -> r.recId != null && r.kind != Kind.CHAT && r.kind != Kind.VOICE
+        VOICE -> r.kind == Kind.VOICE
         GPT -> r.kind == Kind.CHAT
         CALENDAR -> r.recId == null
     }
@@ -70,6 +71,8 @@ data class DetailState(
     val previous: Rec? = null,
     val next: Rec? = null,
     val nearby: List<Result> = emptyList(),
+    /** 검색에서 열었을 때 칠해 보여 줄 낱말 */
+    val keywords: List<String> = emptyList(),
 )
 
 data class ImportState(val running: Boolean = false, val report: GptImport.Report? = null, val message: String? = null)
@@ -109,6 +112,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var message by mutableStateOf<String?>(null)
     var filter by mutableStateOf(Filter.ALL)
+    /** "시간순"을 직접 고른 값. 안 골랐으면 통화·대화만 보일 때 시간순. */
+    var timeOrder by mutableStateOf<Boolean?>(null)
     var importing by mutableStateOf(ImportState())
         private set
     var cleaning by mutableStateOf(false)
@@ -120,6 +125,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var benchJob: Job? = null
 
     fun search(text: String = query, wait: Long = 0) {
+        if (text != query) timeOrder = null
         query = text
         if (text.isBlank()) filter = Filter.ALL
         searchJob?.cancel()
@@ -139,7 +145,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val (from, until) = Search.calendarRange(parsed, today, zone)
                     val events = CalendarRepo.events(getApplication(), from, until)
                     // 물음말만 있으면(키워드도 기간도 없음) 결과를 내지 않는다
-                    val results = if (parsed.keywords.isEmpty() && parsed.period == null && !parsed.chat) emptyList()
+                    val results = if (parsed.keywords.isEmpty() && parsed.period == null && !parsed.chat && !parsed.voice) emptyList()
                     else Search.run(store, events, parsed, zone)
                     HomeState(
                         results,
@@ -153,11 +159,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun open(id: Long) {
+    fun open(id: Long, keywords: List<String> = emptyList()) {
         screen = Screen.Detail(id)
         if (detail?.rec?.id != id) detail = null
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) { store.get(id)?.let(::detailOf) }
+            val loaded = withContext(Dispatchers.IO) { store.get(id)?.let { detailOf(it).copy(keywords = keywords) } }
             if (loaded == null) screen = Screen.Home else detail = loaded
         }
     }

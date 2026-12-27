@@ -28,6 +28,7 @@ import androidx.compose.material3.TimeInput
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -59,7 +62,8 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
     }
 
     // 메모·고치기에서 실수로 나가면 글이 사라지지 않게 한 번 묻는다
-    val close = { if (draft.source != "메모" && !editing) onClose() else if (draft.dirty) askDiscard = true else onClose() }
+    val typed = draft.source == "메모" || draft.source == "말로"
+    val close = { if (!typed && !editing) onClose() else if (draft.dirty) askDiscard = true else onClose() }
     BackHandler { close() }
 
     val date = draft.date
@@ -75,6 +79,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
     Page(
         title = when {
             editing -> "고치기"
+            draft.calendarOnly -> "달력에 넣기"
             draft.source == "메모" -> "새 메모"
             else -> "저장할까요?"
         },
@@ -89,7 +94,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                     draft.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (!editing && date != null) {
                         BigButton(
-                            "달력에 넣고 저장",
+                            if (draft.calendarOnly) "달력에 넣기" else "달력에 넣고 저장",
                             {
                                 if (!canUse) permission.launch(CalendarRepo.PERMISSIONS) else draft.save(toCalendar = true)
                             },
@@ -103,7 +108,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                             Modifier.weight(1f),
                             filled = false,
                         )
-                        BigButton(
+                        if (!draft.calendarOnly) BigButton(
                             if (editing) "저장" else "메모만 저장",
                             { draft.save(toCalendar = false) },
                             Modifier.weight(2f),
@@ -115,10 +120,13 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
             }
         },
     ) {
+        // 말하기를 취소했거나 쓸 수 없으면 바로 글자를 칠 수 있게
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { if (draft.source == "말로" && draft.text.isEmpty()) focus.requestFocus() }
         OutlinedTextField(
             value = draft.text,
             onValueChange = draft::changeText,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus),
             label = { Text("내용") },
             textStyle = MaterialTheme.typography.bodyLarge,
             minLines = 3,
@@ -134,9 +142,9 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
         if (!editing) WhenSection(draft)
         if (!editing && date != null) {
             if (!canUse) {
-                Text("'달력에 넣고 저장'을 누르면 달력 사용을 허용할지 먼저 물어봐요.", style = MaterialTheme.typography.bodyLarge)
+                Text("'${if (draft.calendarOnly) "달력에 넣기" else "달력에 넣고 저장"}'를 누르면 달력 사용을 허용할지 먼저 물어봐요.", style = MaterialTheme.typography.bodyLarge)
                 if (denied) {
-                    Text("허용하지 않아도 메모는 저장할 수 있어요. 창이 안 뜨면 설정에서 켜 주세요.")
+                    Text("허용하지 않아도 글은 저장할 수 있어요. 창이 안 뜨면 설정에서 켜 주세요.")
                     TextButton({
                         context.startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
@@ -160,7 +168,6 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WhenSection(draft: DraftViewModel) {
     var pickDate by rememberSaveable { mutableStateOf(false) }
@@ -176,39 +183,45 @@ private fun WhenSection(draft: DraftViewModel) {
         TextButton({ draft.pickDate(null) }, Modifier.heightIn(min = 48.dp)) { Text("날짜 빼기") }
     }
 
-    if (pickDate) {
-        val state = rememberDatePickerState(
-            initialSelectedDateMillis = (date ?: LocalDate.now()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
-        )
-        DatePickerDialog(
-            onDismissRequest = { pickDate = false },
-            confirmButton = {
-                TextButton({
-                    state.selectedDateMillis?.let { draft.pickDate(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) }
-                    pickDate = false
-                }) { Text("확인") }
-            },
-            dismissButton = { TextButton({ pickDate = false }) { Text("취소") } },
-        ) { DatePicker(state) }
-    }
+    if (pickDate) DatePick(date, { pickDate = false }) { draft.pickDate(it) }
+    if (pickTime) TimePick(time, { pickTime = false }, { draft.pickTime(null) }) { draft.pickTime(it) }
+}
 
-    if (pickTime) {
-        val state = rememberTimePickerState(time?.hour ?: 9, time?.minute ?: 0, is24Hour = false)
-        AlertDialog(
-            onDismissRequest = { pickTime = false },
-            title = { Text("시간") },
-            text = {
-                Column {
-                    TimeInput(state)
-                    TextButton({ draft.pickTime(null); pickTime = false }) { Text("하루 종일로") }
-                }
-            },
-            confirmButton = {
-                TextButton({ draft.pickTime(LocalTime.of(state.hour, state.minute)); pickTime = false }) { Text("확인") }
-            },
-            dismissButton = { TextButton({ pickTime = false }) { Text("취소") } },
-        )
-    }
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DatePick(initial: LocalDate?, onDismiss: () -> Unit, onPick: (LocalDate) -> Unit) {
+    val state = rememberDatePickerState(
+        initialSelectedDateMillis = (initial ?: LocalDate.now()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+    )
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton({
+                state.selectedDateMillis?.let { onPick(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) }
+                onDismiss()
+            }) { Text("확인") }
+        },
+        dismissButton = { TextButton(onDismiss) { Text("취소") } },
+    ) { DatePicker(state) }
+}
+
+/** [onAllDay]가 없으면 "하루 종일로"를 보이지 않는다. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TimePick(initial: LocalTime?, onDismiss: () -> Unit, onAllDay: (() -> Unit)?, onPick: (LocalTime) -> Unit) {
+    val state = rememberTimePickerState(initial?.hour ?: 9, initial?.minute ?: 0, is24Hour = false)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("시간") },
+        text = {
+            Column {
+                TimeInput(state)
+                if (onAllDay != null) TextButton({ onAllDay(); onDismiss() }) { Text("하루 종일로") }
+            }
+        },
+        confirmButton = { TextButton({ onPick(LocalTime.of(state.hour, state.minute)); onDismiss() }) { Text("확인") } },
+        dismissButton = { TextButton(onDismiss) { Text("취소") } },
+    )
 }
 
 @Composable

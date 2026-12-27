@@ -4,6 +4,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -36,11 +41,29 @@ fun StorageScreen(
     onExport: () -> Unit,
     cleaning: Boolean,
     onImport: () -> Unit,
+    hideTitles: Boolean,
+    onHideTitles: (Boolean) -> Unit,
+    onPin: () -> Unit,
+    showCalendarButton: Boolean,
+    onAllowCalendar: () -> Unit,
     onPurge: () -> Unit,
     onDeleteChats: () -> Unit,
 ) {
     var askDelete by rememberSaveable { mutableStateOf(false) }
     Page("저장공간", onBack) {
+        Box("홈 화면 위젯") {
+            Text("위젯의 일정은 홈 화면을 보는 누구에게나 보여요.", style = MaterialTheme.typography.bodyLarge)
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(hideTitles, role = Role.Switch, onValueChange = onHideTitles),
+                Arrangement.SpaceBetween,
+                Alignment.CenterVertically,
+            ) {
+                Text("일정 제목 숨기기", style = MaterialTheme.typography.titleMedium)
+                Switch(hideTitles, null)
+            }
+            BigButton("홈 화면에 위젯 놓기", onPin)
+            if (showCalendarButton) BigButton("위젯에 일정 보이기 (달력 권한 허용)", onAllowCalendar, filled = false)
+        }
         Box("내 기록") {
             Line("기록 수", String.format(Locale.KOREAN, "%,d개", state.records))
             Line("글 원래 크기", formatBytes(state.textBytes))
@@ -52,8 +75,6 @@ fun StorageScreen(
             Line("전체 공간", formatBytes(state.totalBytes))
         }
         BigButton("내 기록 내보내기", onExport, filled = false)
-        BigButton("GPT 대화 가져오기", onImport, filled = false)
-
         Box("정리") {
             Text("지우거나 고친 글의 조각이 파일에 남아 있을 수 있어요. 아래 버튼을 누르면 흔적까지 없애요.", style = MaterialTheme.typography.bodyLarge)
             if (cleaning) {
@@ -92,6 +113,8 @@ fun StorageScreen(
                 Line("평균 찾기 시간", String.format(Locale.KOREAN, "%.2f초", r.searchMillis / 1000))
             }
         }
+        Text("더 보기(선택)", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleLarge)
+        BigButton("GPT 대화 가져오기", onImport, filled = false)
     }
     if (askDelete) DeleteChatsDialog({ askDelete = false }) { askDelete = false; onDeleteChats() }
 }

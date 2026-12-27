@@ -7,8 +7,14 @@ import java.time.temporal.TemporalAdjusters
 /** [from] 이상 [until] 미만 */
 data class Period(val from: LocalDate, val until: LocalDate)
 
-/** [chat]이면 가져온 GPT 대화에서만 찾는다. [gptNamed]는 GPT를 직접 말한 경우. */
-data class Query(val keywords: List<String>, val period: Period?, val chat: Boolean = false, val gptNamed: Boolean = false)
+/** [chat]이면 가져온 GPT 대화에서만 찾는다. [gptNamed]는 GPT를 직접 말한 경우. [voice]면 통화·대화 기록을 먼저 본다. */
+data class Query(
+    val keywords: List<String>,
+    val period: Period?,
+    val chat: Boolean = false,
+    val gptNamed: Boolean = false,
+    val voice: Boolean = false,
+)
 
 object QueryParser {
     private const val TAIL = "(?:에서|에는|에|의|부터|까지|에도|은|는|도)?"
@@ -24,6 +30,9 @@ object QueryParser {
     private val gptTarget = Regex("$GPT\\s*(?:에게|한테|에)")
     private val gptWord = Regex("$GPT(?:에게서|에게|한테서|한테|에서|에|으로|로|랑|하고|은|는|이|가|을|를)?(?:는|도)?")
     private val asked = Regex("물어\\s*[봤본보]|질문\\s*(?:했|한|하였)")
+    private val spoken = Regex(
+        "(?<![가-힣])(?:(?:통화|전화|대화)\\s*(?:(?:할|한|했던|하던)?\\s*때|에서|로)(?:는|도)?(?![가-힣])|(?:통화|전화|대화)\\s*(?:했|한\\s)[가-힣]*|말했[가-힣]*)",
+    )
     private val otherPerson = Regex("[가-힣]+(?:에게|한테)")
     private val askWords = Regex("물어.*|여쭤.*|질문.{0,4}|대화.{0,2}|처음.{0,2}|최근.{0,2}|마지막.{0,3}|가장|번|예전.{0,2}|전에|지난번.{0,2}")
 
@@ -88,6 +97,9 @@ object QueryParser {
         val chat = gptTarget.containsMatchIn(text) ||
             (asked.containsMatchIn(text) && (named || !otherPerson.containsMatchIn(text)))
         if (chat) text = gptWord.replace(text, " ")
+        // "통화 때", "말했"은 낱말로 찾지 않고 통화·대화 기록을 먼저 보는 표시로 쓴다
+        val voice = !chat && spoken.containsMatchIn(text)
+        if (voice) text = spoken.replace(text, " ")
 
         val keywords = Grams.words(text)
             .filterNot { isFiller(it) || (chat && askWords.matches(it)) }
@@ -95,7 +107,7 @@ object QueryParser {
             .filterNot(::isFiller)
             .distinct()
             .take(8)
-        return Query(keywords, period, chat, chat && named)
+        return Query(keywords, period, chat, chat && named, voice)
     }
 
     private fun periodOf(word: String, today: LocalDate): Period {

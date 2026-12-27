@@ -45,5 +45,31 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- 위젯의 "약속 말하기"와 앱의 버튼에서만 연다 -->
+        <activity
+            android:name=".SpeakActivity"
+            android:exported="false"
+            android:taskAffinity="app.moa.note.speak"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
+
+        <receiver
+            android:name=".widget.MoaWidget"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/moa_widget_info" />
+        </receiver>
+
+        <service
+            android:name=".widget.CalendarJob"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

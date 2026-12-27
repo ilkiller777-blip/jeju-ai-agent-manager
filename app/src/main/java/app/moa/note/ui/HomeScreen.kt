@@ -30,8 +30,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -44,6 +48,7 @@ import app.moa.note.Filter
 import app.moa.note.HomeState
 import app.moa.note.R
 import app.moa.note.data.ChatSummary
+import app.moa.note.data.Kind
 import app.moa.note.data.Result
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,9 +68,15 @@ fun HomeScreen(
     filter: Filter,
     onFilter: (Filter) -> Unit,
     onHandoff: (List<Result>) -> Unit,
-    onImport: () -> Unit,
+    onSchedule: () -> Unit,
+    onPin: () -> Unit,
+    focusSearch: Int,
+    timeOrder: Boolean?,
+    onTimeOrder: (Boolean) -> Unit,
 ) {
     val searching = query.isNotBlank()
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(focusSearch) { if (focusSearch > 0) focus.requestFocus() }
     Scaffold(
         modifier = Modifier.fillMaxSize().imePadding(),
         topBar = {
@@ -91,7 +102,7 @@ fun HomeScreen(
                 OutlinedTextField(
                     value = query,
                     onValueChange = onQuery,
-                    modifier = Modifier.weight(1f).heightIn(min = 64.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 64.dp).focusRequester(focus),
                     placeholder = { Text("무엇을 찾을까요?") },
                     textStyle = MaterialTheme.typography.titleMedium,
                     maxLines = 3,
@@ -104,6 +115,7 @@ fun HomeScreen(
                     Icon(painterResource(R.drawable.ic_mic), contentDescription = "말로 찾기")
                 }
             }
+            if (!searching) BigButton("약속 말하기", onSchedule, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
             if (state.searching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
             LazyColumn(
                 Modifier.fillMaxSize(),
@@ -116,12 +128,17 @@ fun HomeScreen(
                 if (state.results.isEmpty()) {
                     if (!state.searching) {
                         item { Empty(searching) }
-                        if (!searching) item { BigButton("GPT 대화 가져오기", onImport, filled = false) }
+                        if (!searching) item { BigButton("홈 화면에 위젯 놓기", onPin, filled = false) }
                     }
                 } else if (searching) {
                     // 대화에서만 찾은 결과는 출처를 고를 것이 없다
                     val filter = if (state.chatOnly) Filter.ALL else filter
-                    val shown = state.results.filter(filter::accepts)
+                    val accepted = state.results.filter(filter::accepts)
+                    // 통화·대화가 여러 날에 걸쳐 있으면 말이 어떻게 바뀌었는지 차례로 볼 수 있게
+                    val voices = accepted.filter { it.kind == Kind.VOICE }
+                    val canOrder = voices.map { it.ts.toDate() }.distinct().size > 1
+                    val inOrder = canOrder && (timeOrder ?: (voices.size == accepted.size))
+                    val shown = if (inOrder) accepted.sortedBy { it.ts } else accepted
                     if (!state.chatOnly) item {
                         Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                             for (f in Filter.entries) {
@@ -147,6 +164,14 @@ fun HomeScreen(
                                 BigButton("GPT에게 넘기기", { onHandoff(shown) }, Modifier.weight(1f), filled = false)
                             }
                         }
+                    }
+                    if (canOrder) item {
+                        FilterChip(
+                            selected = inOrder,
+                            onClick = { onTimeOrder(!inOrder) },
+                            label = { Text(if (inOrder) "시간순 (옛날 → 최근)" else "시간순", style = MaterialTheme.typography.titleSmall) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
                     }
                     for (r in shown) item { ResultCard(r, state.keywords, showDate = true, onOpen) }
                 } else {
@@ -187,7 +212,7 @@ private fun SummaryCard(summary: ChatSummary) {
 private fun Empty(searching: Boolean) {
     Text(
         if (searching) "찾는 기록이 없어요.\n다른 낱말로 찾아보세요."
-        else "아직 기록이 없어요.\n\n아래 '+ 메모'를 누르거나,\n카카오톡·문자에서 글을 '공유'해서\n'모아에 저장'을 골라 주세요.",
+        else "아직 기록이 없어요.\n\n'약속 말하기'나 '+ 메모'를 누르거나,\n카카오톡·문자의 글, 통화 녹음의 글 파일을\n'공유'해서 '모아에 저장'을 골라 주세요.",
         Modifier.fillMaxWidth().padding(vertical = 32.dp),
         style = MaterialTheme.typography.titleMedium,
     )
@@ -202,14 +227,14 @@ fun ResultCard(r: Result, keywords: List<String>, showDate: Boolean, onOpen: (Re
             Text("$date$time · ${r.source}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text(highlight(r.title, keywords), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (r.snippet.isNotBlank() && r.snippet != r.title) {
-                Text(highlight(r.snippet, keywords), style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(highlight(r.snippet, keywords), style = MaterialTheme.typography.bodyLarge, maxLines = if (r.kind == Kind.VOICE) 6 else 3, overflow = TextOverflow.Ellipsis)
             }
         }
     }
 }
 
 @Composable
-private fun highlight(text: String, keywords: List<String>): AnnotatedString {
+fun highlight(text: String, keywords: List<String>): AnnotatedString {
     val style = SpanStyle(
         background = MaterialTheme.colorScheme.primaryContainer,
         color = MaterialTheme.colorScheme.onPrimaryContainer,

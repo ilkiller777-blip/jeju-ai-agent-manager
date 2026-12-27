@@ -9,12 +9,14 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import app.moa.note.core.Candidate
 import app.moa.note.core.DateParser
 import app.moa.note.data.CalendarInfo
 import app.moa.note.data.CalendarRepo
 import app.moa.note.data.Kind
 import app.moa.note.ui.formatDate
 import app.moa.note.ui.formatTime
+import app.moa.note.widget.MoaWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -43,6 +45,10 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
     private var titleTouched = saved["titleTouched"] ?: false
     private var dateTouched = saved["dateTouched"] ?: false
     private var original: String = saved["original"] ?: ""
+
+    /** 대화에서 찾은 약속: 기록은 만들지 않고 달력에만 넣는다(대화는 따로 1건으로 저장). */
+    var calendarOnly by mutableStateOf(saved.get<Boolean>("calendarOnly") ?: false)
+        private set
 
     var calendars by mutableStateOf(emptyList<CalendarInfo>())
         private set
@@ -82,6 +88,20 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         changeText(initial)
     }
 
+    /** 약속 후보 확인. 날짜는 대화 시각 기준으로 이미 정해져 있어 글을 고쳐도 바꾸지 않는다. */
+    fun startEvent(candidate: Candidate, from: String, spoken: LocalDateTime) {
+        reset(null, from)
+        calendarOnly = true
+        saved["calendarOnly"] = true
+        original = candidate.sentence
+        saved["original"] = original
+        text = candidate.sentence
+        saved["text"] = text
+        changeTitle(DateParser.suggestTitle(candidate.sentence, spoken))
+        markDateTouched()
+        setWhen(candidate.date, candidate.time)
+    }
+
     fun startEdit(id: Long, oldTitle: String, body: String) {
         reset(id, "")
         original = body
@@ -109,6 +129,8 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         message = null
         notice = null
         saved["inCalendar"] = false
+        calendarOnly = false
+        saved["calendarOnly"] = false
         reminder = prefs.getInt("reminder", 30)
         title = ""
         date = null
@@ -178,6 +200,8 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         val at = time
         val calendar = calendarId
         if (toCalendar && (day == null || calendar == null)) return
+        val eventOnly = calendarOnly
+        if (eventOnly && !toCalendar) return
         saving = true
         val body = text
         val name = title.trim().ifEmpty { body.trim().lineSequence().first().take(40) }
@@ -195,8 +219,11 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                     var stored = body
                     if (toCalendar) {
                         val times = CalendarRepo.times(day!!, at, ZoneId.systemDefault())
-                        // 앞선 시도에서 이미 달력에 들어갔으면 다시 넣지 않는다
-                        if (saved.get<Boolean>("inCalendar") != true) {
+                        // 앞선 시도에서 이미 달력에 들어갔거나 같은 약속이 있으면 다시 넣지 않는다
+                        val there = eventOnly && CalendarRepo.events(app, times.start, times.start + 1)
+                            .any { it.title == name && it.begin == times.start }
+                        if (there) warning = "달력에 이미 있는 일정이에요."
+                        if (!there && saved.get<Boolean>("inCalendar") != true) {
                             eventId = CalendarRepo.insert(app, calendar!!, name, body, times)
                             if (eventId == null) {
                                 failure = "달력에 넣지 못했어요. 다른 달력을 골라 보세요."
@@ -207,11 +234,12 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                             }
                             prefs.edit().putLong("calendar", calendar).apply()
                         }
+                        if (eventOnly) return@runCatching 0L
                         stored = "$body\n\n[일정] ${formatDate(day)} ${at?.let(::formatTime) ?: "하루 종일"}"
                     }
                     val kind = when {
                         toCalendar -> Kind.EVENT
-                        source == "메모" -> Kind.MEMO
+                        source == "메모" || source == "말로" -> Kind.MEMO
                         else -> Kind.SHARE
                     }
                     app.store.insert(System.currentTimeMillis(), kind, name, source, stored)
@@ -226,6 +254,7 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                     null
                 }
             }
+            if (toCalendar && result != null) MoaWidget.refresh(app)
             if (result == null) {
                 saving = false
                 message = failure

@@ -14,6 +14,8 @@ object Kind {
     const val SHARE = "share"
     const val EVENT = "event"
     const val CHAT = "chat"
+    /** 통화·대화를 글로 옮긴 것. ts는 대화한 시각. */
+    const val VOICE = "voice"
 }
 
 /** [ext]는 가져온 대화의 고유 값("gpt:대화:질문"), [seq]는 그 대화 안의 순서. */
@@ -103,6 +105,10 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         id
     }
 
+    /** 같은 시각·종류·글의 기록이 있으면 그 id. */
+    fun same(ts: Long, kind: String, body: String): Long? =
+        list("SELECT $COLS FROM rec r WHERE r.ts = $ts AND r.kind = ?", kind).firstOrNull { it.body == body }?.id
+
     private fun index(id: Long, title: String, body: String) =
         writableDatabase.execSQL("INSERT INTO idx(docid, t) VALUES(?, ?)", arrayOf<Any>(id, Grams.index("$title\n$body")))
 
@@ -176,8 +182,9 @@ class Store(private val context: Context, private val name: String = "moa.db") :
      * 일치한 낱말 수가 많은 순, 같으면 최신순. 낱말이 없으면 기간 안의 기록 전부. [from] 이상 [until] 미만.
      * [chat]: true면 가져온 대화만, false면 그 밖의 기록만.
      */
-    fun search(keywords: List<String>, from: Long? = null, until: Long? = null, limit: Int = 50, chat: Boolean? = null): List<Hit> {
-        val where = "${period(from, until)} AND ${kindFilter(chat)}"
+    fun search(keywords: List<String>, from: Long? = null, until: Long? = null, limit: Int = 50, chat: Boolean? = null, voice: Boolean = false): List<Hit> {
+        var where = "${period(from, until)} AND ${kindFilter(chat)}"
+        if (voice) where += " AND r.kind = '${Kind.VOICE}'"
         val sql = if (keywords.isEmpty()) {
             "SELECT $COLS, 0 FROM rec r WHERE $where ORDER BY r.ts DESC, r.id DESC LIMIT $limit"
         } else {

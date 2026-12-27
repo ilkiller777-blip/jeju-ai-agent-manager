@@ -17,6 +17,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.moa.note.DetailState
@@ -27,6 +36,22 @@ import app.moa.note.data.Search
 
 /** 아주 긴 글은 이만큼씩 펼친다. */
 private const val PAGE = 20_000
+private const val EDIT_LIMIT = 50_000
+
+private fun pageRanges(body: String): List<IntRange> = buildList {
+    var start = 0
+    while (start < body.length) {
+        var end = minOf(start + PAGE, body.length)
+        if (end < body.length && Character.isHighSurrogate(body[end - 1])) end--
+        add(start until end)
+        start = end
+    }
+}
+
+/** 낱말이 나오는 자리(앞에서부터, 최대 500곳). */
+private fun matchesIn(body: String, words: List<String>): List<Int> = words
+    .flatMap { w -> generateSequence(body.indexOf(w, ignoreCase = true)) { body.indexOf(w, it + w.length, ignoreCase = true) }.takeWhile { it >= 0 }.take(500).toList() }
+    .distinct().sorted().take(500)
 
 @Composable
 fun DetailScreen(
@@ -39,7 +64,35 @@ fun DetailScreen(
 ) {
     var askDelete by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableIntStateOf(1) }
-    Page("기록", onBack) {
+    val body = state?.rec?.body.orEmpty()
+    val words = state?.keywords.orEmpty()
+    val ranges = remember(body) { pageRanges(body) }
+    val matches = remember(body, words) { matchesIn(body, words) }
+    var at by rememberSaveable { mutableIntStateOf(0) }
+    var jumps by remember { mutableIntStateOf(0) }
+    val layouts = remember(body) { mutableStateMapOf<Int, TextLayoutResult>() }
+    val requesters = remember(body) { List(ranges.size) { BringIntoViewRequester() } }
+    // 고른 일치 지점이 든 쪽까지 펼치고, 그려진 뒤에 그 줄로 옮긴다
+    LaunchedEffect(matches, jumps) {
+        val offset = matches.getOrNull(at) ?: return@LaunchedEffect
+        val page = ranges.indexOfFirst { offset in it }
+        if (page < 0) return@LaunchedEffect
+        pages = maxOf(pages, page + 1)
+        while (layouts[page] == null) withFrameNanos {}
+        withFrameNanos {}
+        val box = layouts.getValue(page).getBoundingBox(offset - ranges[page].first)
+        requesters[page].bringIntoView(box.copy(top = box.top - 200f, bottom = box.bottom + 400f))
+    }
+    val next: @Composable () -> Unit = {
+        if (matches.isNotEmpty()) Surface(tonalElevation = 3.dp) {
+            BigButton(
+                "다음 일치 (${at + 1}/${matches.size})",
+                { at = (at + 1) % matches.size; jumps++ },
+                Modifier.navigationBarsPadding().padding(16.dp),
+            )
+        }
+    }
+    Page("기록", onBack, bottom = next) {
         val rec = state?.rec ?: return@Page
         val chat = rec.kind == Kind.CHAT
         Text(
@@ -47,21 +100,20 @@ fun DetailScreen(
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary,
         )
-        Text(rec.title, style = MaterialTheme.typography.headlineSmall)
-        var start = 0
-        var shown = 0
+        Text(highlight(rec.title, words), style = MaterialTheme.typography.headlineSmall)
         SelectionContainer {
             Column {
-                while (start < rec.body.length && shown < pages) {
-                    var end = minOf(start + PAGE, rec.body.length)
-                    if (end < rec.body.length && Character.isHighSurrogate(rec.body[end - 1])) end--
-                    Text(rec.body.substring(start, end), style = MaterialTheme.typography.bodyLarge)
-                    start = end
-                    shown++
+                for (i in 0 until minOf(pages, ranges.size)) {
+                    Text(
+                        highlight(rec.body.substring(ranges[i].first, ranges[i].last + 1), words),
+                        Modifier.bringIntoViewRequester(requesters[i]),
+                        style = MaterialTheme.typography.bodyLarge,
+                        onTextLayout = { layouts[i] = it },
+                    )
                 }
             }
         }
-        if (start < rec.body.length) BigButton("이어서 보기", { pages++ }, filled = false)
+        if (pages < ranges.size) BigButton("이어서 보기", { pages++ }, filled = false)
         BigButton(
             "GPT에게 넘기기",
             {
@@ -69,8 +121,8 @@ fun DetailScreen(
                 onHandoff(listOf(Search.result(rec)) + others)
             },
         )
-        // 가져온 대화는 원본 보관용이라 고치지 않는다(다시 가져오면 덮어쓰게 된다)
-        if (!chat) BigButton("고치기", { onEdit(rec) }, filled = false)
+        // 가져온 대화는 원본 보관용이라 고치지 않는다(다시 가져오면 덮어쓰게 된다). 아주 긴 글은 화면이 감당하지 못한다
+        if (!chat && rec.body.length <= EDIT_LIMIT) BigButton("고치기", { onEdit(rec) }, filled = false)
         BigButton("지우기", { askDelete = true }, filled = false)
 
         if (state.previous != null || state.next != null) {
