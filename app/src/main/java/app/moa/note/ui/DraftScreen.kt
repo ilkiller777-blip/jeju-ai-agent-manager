@@ -217,6 +217,9 @@ private fun WhenSection(draft: DraftViewModel) {
     } else {
         BigButton("날짜: ${formatDate(date)}", { pickDate = true }, filled = false)
         BigButton("시간: ${time?.let(::formatTime) ?: "하루 종일"}", { pickTime = true }, filled = false)
+        draft.guessed?.let {
+            Text("말에 '$it'만 있어서 ${formatTime(time!!)}로 넣었어요. 다르면 시간을 눌러 바꿔 주세요.", style = MaterialTheme.typography.bodyLarge)
+        }
         TextButton({ draft.pickDate(null) }, Modifier.heightIn(min = 48.dp)) { Text("날짜 빼기") }
     }
 
@@ -292,22 +295,34 @@ private val reminders = listOf(
 
 @Composable
 private fun ReminderChooser(draft: DraftViewModel) {
-    if (draft.time == null) {
-        val on = draft.reminder != DraftViewModel.NO_REMINDER
-        BigButton(
-            if (on) "달력 알림: 전날 오전 9시" else "달력 알림: 없음",
-            { draft.chooseReminder(if (on) DraftViewModel.NO_REMINDER else 30) },
-            filled = false,
-        )
-        return
-    }
     var open by rememberSaveable { mutableStateOf(false) }
+    // 시간이 없는데 "1시간 전"처럼 고르면 시간부터 묻는다
+    var waiting by rememberSaveable { mutableStateOf<Int?>(null) }
+    val timed = draft.time != null
+    val label = if (!timed && draft.reminder != DraftViewModel.NO_REMINDER) "전날 오전 9시"
+    else reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"
     Box {
-        BigButton("달력 알림: ${reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"}", { open = true }, filled = false)
+        BigButton("달력 알림: $label", { open = true }, filled = false)
         DropdownMenu(open, { open = false }) {
-            for ((minutes, label) in reminders) {
-                DropdownMenuItem(text = { Text(label) }, onClick = { draft.chooseReminder(minutes); open = false })
+            for ((minutes, name) in reminders) {
+                val before = !timed && minutes in 1..60
+                val text = when {
+                    before -> "$name (시간 정하기)"
+                    !timed && minutes == 24 * 60 -> "전날 오전 9시"
+                    else -> name
+                }
+                DropdownMenuItem(
+                    text = { Text(text, style = MaterialTheme.typography.titleMedium) },
+                    onClick = { open = false; if (before) waiting = minutes else draft.chooseReminder(minutes) },
+                )
             }
+        }
+    }
+    if (draft.reminderPassed()) Text("이 알림은 울릴 시각이 이미 지났어요. 다른 알림을 골라 주세요.", color = MaterialTheme.colorScheme.error)
+    waiting?.let { minutes ->
+        TimePick(null, { waiting = null }, null) {
+            draft.pickTime(it)
+            draft.chooseReminder(minutes)
         }
     }
 }

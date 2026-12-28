@@ -13,8 +13,8 @@ android {
         applicationId = "app.moa.note"
         minSdk = 29
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.4.1"
     }
     signingConfigs {
         // 시험용 키. 판매용 빌드는 반드시 별도의 비밀 키로 서명해야 한다.

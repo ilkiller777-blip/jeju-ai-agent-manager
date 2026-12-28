@@ -9,6 +9,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Looper
 import androidx.lifecycle.SavedStateHandle
+import app.moa.note.core.Candidate
 import app.moa.note.data.CalendarRepo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,6 +21,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 
 class FakeCalendar : ContentProvider() {
     val events = mutableListOf<Long>()
@@ -58,7 +61,7 @@ class ReminderTest {
         val draft = DraftViewModel(app, SavedStateHandle())
         draft.startNew("견적 회의", "공유")
         draft.pickDate(LocalDate.of(2027, 1, 5))
-        if (timed) draft.pickTime(java.time.LocalTime.of(15, 0))
+        if (timed) draft.pickTime(LocalTime.of(15, 0))
         reminder?.let(draft::chooseReminder)
         draft.save(toCalendar = true)
         val deadline = System.currentTimeMillis() + 10_000
@@ -82,6 +85,32 @@ class ReminderTest {
         save(30, timed = false)
         save(DraftViewModel.NO_REMINDER, timed = false)
         assertEquals(listOf(900), calendar.reminders)
+    }
+
+    @Test fun vagueTimeIsGuessedSoOneHourBeforeWorks() {
+        val spoken = LocalDateTime.of(2027, 1, 5, 14, 0)
+        fun draft(s: String, at: LocalDateTime = spoken) = DraftViewModel(app, SavedStateHandle()).apply {
+            startEvent(Candidate(s, LocalDate.of(2027, 1, 5), null), "카카오톡", at)
+        }
+        val d = draft("오늘 저녁에 시장보러 가야돼")
+        assertEquals("저녁" to LocalTime.of(18, 0), d.guessed to d.time)
+        d.chooseReminder(60)
+        assertEquals(false, d.reminderPassed(LocalDateTime.of(2027, 1, 5, 16, 59)))
+        assertEquals(true, d.reminderPassed(LocalDateTime.of(2027, 1, 5, 17, 1)))
+        d.pickTime(null)
+        assertNull(d.guessed)
+        assertEquals(true, d.reminderPassed(spoken)) // 전날 오전 9시
+        // 이미 지난 저녁이거나 낱말이 날짜에 붙어 있지 않으면 짐작하지 않는다
+        assertNull(draft("오늘 저녁에 시장보러 가야돼", spoken.withHour(19)).time)
+        assertNull(draft("오늘 회의하고 저녁은 각자 먹자").time)
+        d.pickTime(LocalTime.of(19, 30))
+        d.save(toCalendar = true)
+        val deadline = System.currentTimeMillis() + 10_000
+        while (d.savedId == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        assertEquals(listOf(60), calendar.reminders)
     }
 
     @Test fun reminderFailureKeepsEvent() {

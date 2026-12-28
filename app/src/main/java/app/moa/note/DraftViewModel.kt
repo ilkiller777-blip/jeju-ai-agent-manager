@@ -61,6 +61,10 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
     /** 메모 알림으로 직접 고른 값. 안 골랐으면 [alert]가 정한다. */
     private var alertChoice by mutableStateOf(saved.get<Int>("alert"))
 
+    /** 시각을 짐작해 넣었으면 근거가 된 낱말("저녁"). 시간을 직접 고르면 없어진다. */
+    var guessed by mutableStateOf(saved.get<String>("guessed"))
+        private set
+
     var calendars by mutableStateOf(emptyList<CalendarInfo>())
         private set
     var calendarId by mutableStateOf<Long?>(null)
@@ -132,6 +136,7 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         changeTitle(if (party == null) suggested else "$party · $suggested".take(40))
         markDateTouched()
         setWhen(candidate.date, candidate.time)
+        if (candidate.time == null) guess(candidate.sentence, spoken)
     }
 
     fun startEdit(id: Long, oldTitle: String, body: String) {
@@ -171,6 +176,8 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         title = ""
         date = null
         time = null
+        guessed = null
+        saved["guessed"] = null
         refreshCalendars()
     }
 
@@ -182,6 +189,7 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         if (!dateTouched) {
             val parsed = DateParser.parse(value, now)
             setWhen(parsed?.date, parsed?.time)
+            guess(value, now)
         }
         if (!titleTouched) {
             title = DateParser.suggestTitle(value, now)
@@ -216,6 +224,23 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         time = t
         saved["date"] = d?.toString()
         saved["time"] = t?.toString()
+        guessed = null
+        saved["guessed"] = null
+    }
+
+    private fun guess(text: String, spoken: LocalDateTime) {
+        val (word, at) = DateParser.roughTime(text, spoken) ?: return
+        setWhen(date, at)
+        guessed = word
+        saved["guessed"] = word
+    }
+
+    /** 고른 달력 알림이 울릴 때가 이미 지났는지. */
+    fun reminderPassed(now: LocalDateTime = LocalDateTime.now()): Boolean {
+        val day = date ?: return false
+        if (reminder == NO_REMINDER) return false
+        val at = time?.let { day.atTime(it).minusMinutes(reminder.toLong()) } ?: day.minusDays(1).atTime(9, 0)
+        return at < now
     }
 
     fun refreshCalendars() {

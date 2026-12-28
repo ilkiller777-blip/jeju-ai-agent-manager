@@ -172,6 +172,16 @@ object DateParser {
         return ParsedDate(date, t?.value, ranges.minOf { it.first }..ranges.maxOf { it.last }, d != null)
     }
 
+    private val rough = Regex("""^(?:은|는|도|에)?\s*(아침|오전|점심|오후|저녁|밤)(?![가-힣]*(?:마다|내내))""")
+    private val roughTimes = mapOf("아침" to 8, "오전" to 10, "점심" to 12, "오후" to 15, "저녁" to 18, "밤" to 21)
+
+    /** 몇 시인지 없이 "오늘 저녁"처럼 말했을 때의 짐작: 말한 낱말과 시각. 확인 화면에서만 쓴다. */
+    fun roughTime(text: String, now: LocalDateTime): Pair<String, LocalTime>? {
+        val p = parse(text, now)?.takeIf { it.dated && it.time == null } ?: return null
+        val word = rough.find(text.substring(p.span.last + 1))?.groupValues?.get(1) ?: return null
+        return (word to LocalTime.of(roughTimes.getValue(word), 0)).takeIf { p.date.atTime(it.second) > now }
+    }
+
     /** 일정 제목 제안: 날짜·시각 부분을 뺀 첫 줄. */
     fun suggestTitle(text: String, now: LocalDateTime): String {
         var line = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return ""
