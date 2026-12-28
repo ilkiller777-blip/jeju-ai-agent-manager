@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 파일로 설치하는 판. Play 프로텍트는 알림 읽기 서비스가 선언된 앱의 파일 설치를 막으므로 뺀다 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <service
+            android:name="app.moa.note.notify.MessageListener"
+            tools:node="remove" />
+    </application>
+</manifest>

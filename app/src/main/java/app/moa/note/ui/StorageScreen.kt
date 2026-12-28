@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import app.moa.note.notify.MessageListener
 import app.moa.note.speech.Methods
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -64,7 +65,7 @@ fun StorageScreen(
         method = it.label
     }
     Page("저장공간", onBack) {
-        BigButton("자동으로 찾기 설정", onFind)
+        if (remember { MessageListener.included(context) }) BigButton("자동으로 찾기 설정", onFind)
         Box("말하기") {
             BigButton("듣는 방법: $method", { choosing = true }, filled = false)
             BigButton("인식 비교하기", onCompare, filled = false)

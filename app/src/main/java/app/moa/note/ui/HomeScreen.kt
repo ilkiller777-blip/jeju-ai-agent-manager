@@ -50,6 +50,8 @@ import app.moa.note.R
 import app.moa.note.data.ChatSummary
 import app.moa.note.data.Kind
 import app.moa.note.data.Result
+import app.moa.note.notify.MessageListener
+import androidx.compose.ui.platform.LocalContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +80,8 @@ fun HomeScreen(
 ) {
     val searching = query.isNotBlank()
     val focus = remember { FocusRequester() }
+    val context = LocalContext.current
+    val autoFind = remember { MessageListener.included(context) }
     LaunchedEffect(focusSearch) { if (focusSearch > 0) focus.requestFocus() }
     Scaffold(
         modifier = Modifier.fillMaxSize().imePadding(),
@@ -85,7 +89,7 @@ fun HomeScreen(
             TopAppBar(
                 title = { Text("모아", fontWeight = FontWeight.Bold) },
                 actions = {
-                    TextButton(onFind, Modifier.heightIn(min = 48.dp)) {
+                    if (autoFind) TextButton(onFind, Modifier.heightIn(min = 48.dp)) {
                         Text("자동 찾기", style = MaterialTheme.typography.titleMedium)
                     }
                     TextButton(onStorage, Modifier.heightIn(min = 48.dp)) {

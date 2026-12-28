@@ -25,6 +25,14 @@ android {
             keyPassword = "android"
         }
     }
+    buildTypes {
+        // 알림 읽기("자동으로 찾기")를 뺀 파일 설치용
+        create("lite") {
+            initWith(getByName("debug"))
+            matchingFallbacks += "debug"
+            versionNameSuffix = "-lite"
+        }
+    }
     buildFeatures { compose = true }
     testOptions { unitTests.isIncludeAndroidResources = true }
 }

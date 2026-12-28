@@ -1,5 +1,7 @@
 package app.moa.note.notify
 
+import android.content.ComponentName
+import android.content.Context
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import java.util.concurrent.Executors
@@ -21,6 +23,11 @@ class MessageListener : NotificationListenerService() {
     }
 
     companion object {
+        /** 파일 설치용(lite)에는 이 서비스가 없다. */
+        fun included(context: Context): Boolean = runCatching {
+            context.packageManager.getServiceInfo(ComponentName(context, MessageListener::class.java), 0)
+        }.isSuccess
+
         @Volatile
         var connected = false
             private set

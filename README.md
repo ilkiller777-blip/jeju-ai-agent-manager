@@ -53,6 +53,8 @@ JDK 21과 Android SDK(`platforms;android-37.2`, `build-tools;37.0.0`)가 필요�
 
 APK: `app/build/outputs/apk/debug/app-debug.apk`
 
+파일 설치용: `./gradlew assembleLite` → `app/build/outputs/apk/lite/app-lite.apk`. Google Play 프로텍트는 알림 읽기 서비스가 선언된 앱을 파일로 설치하는 것을 막을 수 있어, "자동으로 찾기"만 뺀 판입니다. 서명과 저장 형식이 같아 서로 덮어 설치할 수 있습니다.
+
 `app/debug.keystore`(비밀번호 `android`)는 시험용입니다. 같은 키라서 새 빌드를 덮어 설치할 수 있습니다. 판매·배포에는 별도의 비밀 키를 써야 합니다.
 
 ## 저장 형식
