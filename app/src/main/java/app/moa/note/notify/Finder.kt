@@ -129,9 +129,7 @@ object Finder {
         replaced.forEach { Notices.cancelFound(context, it.id) }
         // 이어 붙인 기록은 id가 바뀌므로 걸어 둔 알림도 다시 건다
         replaced.firstOrNull()?.let { old ->
-            Alarms.cancel(context, old.rec)
-            ids.firstNotNullOfOrNull(store::found)?.let { store.remind(it.rec) }?.takeUnless { it.fired }
-                ?.let { Alarms.set(context, it) }
+            ids.firstNotNullOfOrNull(store::found)?.let { Alarms.moved(context, old.rec, it.rec) }
         }
         ids.mapNotNull(store::found).forEach { Notices.found(context, it) }
         changed(context)

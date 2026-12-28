@@ -15,6 +15,7 @@ import app.moa.note.core.QueryParser
 import app.moa.note.data.CalendarRepo
 import app.moa.note.data.Found
 import app.moa.note.data.Kind
+import app.moa.note.data.Picks
 import app.moa.note.data.Remind
 import app.moa.note.data.Search
 import app.moa.note.data.Store
@@ -72,13 +73,15 @@ class NotifyTest {
     @Test fun joiningNextMessageKeepsReminderScheduled() {
         post(chat(M("홍길동", "내일 만나요", now)))
         val old = store.pending().single()
+        app.store.link(old.rec, 77)
         Alarms.set(app, Remind(old.rec, tomorrow.plusDays(1), LocalTime.of(9, 0), 0))
         post(chat(M("홍길동", "오후 3시에 봐요", now + 60_000)), at = now + 60_000)
         val joined = store.pending().single()
         assertTrue(joined.rec != old.rec)
-        assertNotNull(store.remind(joined.rec))
+        assertEquals(1, store.reminds(joined.rec).size)
+        assertEquals(listOf(77L), store.links(joined.rec))
         val alarm = shadowOf(app.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.single()
-        assertEquals(joined.rec.toString(), shadowOf(alarm.operation).savedIntent.data!!.lastPathSegment)
+        assertEquals(store.reminds(joined.rec).single().id.toString(), shadowOf(alarm.operation).savedIntent.data!!.lastPathSegment)
     }
 
     @Test fun messagingStyleSavesRecordFindsAppointmentAndNotifiesPrivately() {
@@ -240,6 +243,9 @@ class NotifyTest {
         val activity = Robolectric.buildActivity(MainActivity::class.java, intent).setup().get()
         val draft = ViewModelProvider(activity)[DraftViewModel::class.java]
         assertTrue(draft.calendarOnly)
+        // 시간이 있는 약속은 알림을 눌러 들어와도 같은 선택이 다 있다: 1시간 전이 기본
+        assertEquals(Picks(false, true), draft.picks())
+        assertEquals(1, draft.alertCount())
         assertEquals("홍길동 · 만나요", draft.title)
         assertEquals(tomorrow to LocalTime.of(15, 0), draft.date to draft.time)
         assertEquals(0, calendar.events.size)
@@ -253,6 +259,7 @@ class NotifyTest {
         assertEquals(Found.ADDED, store.found(f.id)!!.state)
         assertTrue(store.pending().isEmpty())
         assertEquals(1L, store.totals().first) // 기록은 새로 만들지 않는다
+        assertEquals(1, store.links(f.rec).size) // 메시지 기록과 일정을 잇는다
     }
 
     @Test fun exampleGoesThroughTheSamePipelineEvenWhenOff() {
@@ -318,7 +325,7 @@ class NotifyTest {
         upgraded.markSeen("x")
         assertTrue(upgraded.seen("x"))
         assertTrue(upgraded.reminds().isEmpty())
-        assertEquals(3, upgraded.readableDatabase.version)
+        assertEquals(4, upgraded.readableDatabase.version)
         upgraded.close()
     }
 }

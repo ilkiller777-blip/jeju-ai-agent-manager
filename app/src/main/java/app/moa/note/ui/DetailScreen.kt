@@ -61,7 +61,7 @@ fun DetailScreen(
     onEdit: (Rec) -> Unit,
     onOpen: (Result) -> Unit,
     onHandoff: (List<Result>) -> Unit,
-    reminder: @Composable () -> Unit = {},
+    appointment: @Composable () -> Unit = {},
 ) {
     var askDelete by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableIntStateOf(1) }
@@ -102,6 +102,8 @@ fun DetailScreen(
             color = MaterialTheme.colorScheme.primary,
         )
         Text(highlight(rec.title, words), style = MaterialTheme.typography.headlineSmall)
+        // 긴 글 아래로 밀리지 않게 제목 바로 밑에
+        if (!chat) appointment()
         SelectionContainer {
             Column {
                 for (i in 0 until minOf(pages, ranges.size)) {
@@ -115,7 +117,6 @@ fun DetailScreen(
             }
         }
         if (pages < ranges.size) BigButton("이어서 보기", { pages++ }, filled = false)
-        reminder()
         BigButton(
             "GPT에게 넘기기",
             {

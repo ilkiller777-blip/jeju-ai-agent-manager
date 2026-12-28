@@ -33,7 +33,7 @@ import app.moa.note.speech.Listen
 import app.moa.note.ui.CompareScreen
 import app.moa.note.ui.FindScreen
 import app.moa.note.ui.FoundCard
-import app.moa.note.ui.RemindSection
+import app.moa.note.ui.AppointmentSection
 import app.moa.note.ui.VoiceScreen
 import app.moa.note.ui.DetailScreen
 import app.moa.note.ui.DraftScreen
@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
                     if (!calendarAllowed) toast("달력 권한이 없어 달력은 빼고 찾아요")
                     MoaWidget.refresh(this)
                     model.search()
+                    model.refreshDetail()
                 }
                 val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
                     uri?.let(model::export)
@@ -190,13 +191,15 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpen = openResult,
                             onHandoff = { results -> model.openHandoff(results, checked = 1) },
-                            reminder = {
+                            appointment = {
                                 model.detail?.takeIf { it.rec.id == screen.id }?.let { d ->
-                                    RemindSection(
-                                        d.remind,
+                                    AppointmentSection(
+                                        d.appointments,
                                         d.suggested,
-                                        onSet = { date, time, before -> model.setRemind(screen.id, date, time, before) },
-                                        onRemove = { model.setRemind(screen.id, null, null, null) },
+                                        onSave = { target, date, time, picks, done ->
+                                            model.changeAppointment(screen.id, target, date, time, picks, done)
+                                        },
+                                        onAllowCalendar = { permission.launch(CalendarRepo.PERMISSIONS) },
                                     )
                                 }
                             },
@@ -334,6 +337,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         calendarAllowed = CalendarRepo.canRead(this)
         model.search() // 공유로 저장한 것, 달력 변경을 반영
+        model.refreshDetail()
         val app = applicationContext
         // 강제 종료 등으로 사라진 알람을 다시 건다
         thread { runCatching { Alarms.restore(app) } }

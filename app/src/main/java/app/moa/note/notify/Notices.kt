@@ -25,6 +25,8 @@ import java.util.Locale
 object Notices {
     const val FOUND = "found"
     const val REMIND = "remind"
+    /** 알림 하나마다의 표시(번호는 알림의 id). */
+    private const val ALERT = "alert"
 
     fun allowed(context: Context): Boolean =
         (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
@@ -79,20 +81,23 @@ object Notices {
         manager(context).notify(FOUND, f.id.toInt(), n)
     }
 
-    fun remind(context: Context, rec: Rec) {
+    fun remind(context: Context, rec: Rec, alert: Long) {
         if (!allowed(context)) return
         val n = builder(context, REMIND)
             .setContentTitle(rec.title)
             .setContentText(rec.body.take(100))
             .setContentIntent(open(context, MainActivity.ACTION_OPEN, rec.id))
-            .addAction(action("완료", Alarms.broadcast(context, Alarms.DONE, rec.id)))
-            .addAction(action("10분 뒤 다시", Alarms.broadcast(context, Alarms.SNOOZE, rec.id)))
+            .addAction(action("완료", Alarms.broadcast(context, Alarms.DONE, alert)))
+            .addAction(action("10분 뒤 다시", Alarms.broadcast(context, Alarms.SNOOZE, alert)))
             .build()
-        manager(context).notify(REMIND, rec.id.toInt(), n)
+        manager(context).notify(ALERT, alert.toInt(), n)
     }
 
     fun cancelFound(context: Context, id: Long) = manager(context).cancel(FOUND, id.toInt())
 
+    fun cancelAlert(context: Context, alert: Long) = manager(context).cancel(ALERT, alert.toInt())
+
+    /** 0.4까지 띄운 알림(번호가 기록의 id). */
     fun cancelRemind(context: Context, rec: Long) = manager(context).cancel(REMIND, rec.toInt())
 
     const val EXTRA_ID = "id"

@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.moa.note.DraftViewModel
+import app.moa.note.data.CalendarInfo
 import app.moa.note.data.CalendarRepo
 import app.moa.note.notify.Notices
 import java.time.Instant
@@ -69,7 +70,8 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
 
     val date = draft.date
     val memoAlert = date != null && !editing && !draft.calendarOnly
-    val alert = draft.alert()
+    val count = draft.alertCount()
+    val countText = if (count == 0) "알림 없음" else "알림 ${count}개"
     var notify by remember { mutableStateOf(Notices.allowed(context)) }
     var saveAfterAsk by rememberSaveable { mutableStateOf(false) }
     val askNotify = rememberNotifyRequest {
@@ -107,7 +109,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                     draft.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (!editing && date != null) {
                         BigButton(
-                            if (draft.calendarOnly) "달력에 넣기" else "달력에 넣고 저장",
+                            "${if (draft.calendarOnly) "달력에 넣기" else "달력에 넣고 저장"} ($countText)",
                             {
                                 if (!canUse) permission.launch(CalendarRepo.PERMISSIONS) else draft.save(toCalendar = true)
                             },
@@ -125,16 +127,14 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                             when {
                                 editing -> "저장"
                                 !memoAlert -> "메모만 저장"
-                                alert == NO_ALERT -> "메모만 저장 (알림 없음)"
-                                !notify -> "메모만 저장 (알림 꺼짐)"
-                                alert == 0 -> "메모만 저장 (${alertLabel(draft.time != null, 0)} 알림)"
-                                else -> "메모만 저장 (알림 ${alertLabel(draft.time != null, alert)})"
+                                count > 0 && !notify -> "메모만 저장 (알림 꺼짐)"
+                                else -> "메모만 저장 ($countText)"
                             },
                             {
                                 // 처음이면 '알림' 허용부터 묻는다(안드로이드 13 이상)
                                 val asked = context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
                                     .getBoolean("askedNotify", false)
-                                if (memoAlert && alert != NO_ALERT && !notify && !asked && android.os.Build.VERSION.SDK_INT >= 33) {
+                                if (memoAlert && count > 0 && !notify && !asked && android.os.Build.VERSION.SDK_INT >= 33) {
                                     saveAfterAsk = true
                                     askNotify()
                                 } else {
@@ -170,12 +170,9 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
             singleLine = true,
         )
         if (!editing) WhenSection(draft)
-        if (memoAlert) {
-            AlertButton("메모 알림", draft.time != null, alert) {
-                draft.chooseAlert(it)
-                if (it != NO_ALERT && !notify) askNotify()
-            }
-            if (alert != NO_ALERT) AlertNotes(askNotify)
+        if (!editing && date != null) {
+            AlertPicker(date, draft.time, draft.picks(), draft::choosePicks, draft::pickHourTime)
+            if (memoAlert && count > 0) AlertNotes(askNotify, "'메모만 저장'은 모아가 알려요. ")
         }
         if (!editing && date != null) {
             if (!canUse) {
@@ -189,8 +186,7 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                     }) { Text("휴대폰 설정 열기") }
                 }
             } else {
-                CalendarChooser(draft)
-                ReminderChooser(draft)
+                CalendarChooser(draft.calendars, draft.calendarId, draft::chooseCalendar)
             }
         }
     }
@@ -265,9 +261,9 @@ fun TimePick(initial: LocalTime?, onDismiss: () -> Unit, onAllDay: (() -> Unit)?
 }
 
 @Composable
-private fun CalendarChooser(draft: DraftViewModel) {
+fun CalendarChooser(calendars: List<CalendarInfo>, id: Long?, onChoose: (Long) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
-    val chosen = draft.calendars.firstOrNull { it.id == draft.calendarId }
+    val chosen = calendars.firstOrNull { it.id == id }
     if (chosen == null) {
         Text("쓸 수 있는 달력이 없어요. 달력 앱에서 계정을 먼저 확인해 주세요.")
         return
@@ -275,54 +271,12 @@ private fun CalendarChooser(draft: DraftViewModel) {
     Box {
         BigButton("넣을 달력: ${chosen.name}", { open = true }, filled = false)
         DropdownMenu(open, { open = false }) {
-            for (c in draft.calendars) {
+            for (c in calendars) {
                 DropdownMenuItem(
                     text = { Column { Text(c.name); Text(c.account, style = MaterialTheme.typography.bodySmall) } },
-                    onClick = { draft.chooseCalendar(c.id); open = false },
+                    onClick = { onChoose(c.id); open = false },
                 )
             }
-        }
-    }
-}
-
-private val reminders = listOf(
-    DraftViewModel.NO_REMINDER to "없음",
-    10 to "10분 전",
-    30 to "30분 전",
-    60 to "1시간 전",
-    24 * 60 to "하루 전",
-)
-
-@Composable
-private fun ReminderChooser(draft: DraftViewModel) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    // 시간이 없는데 "1시간 전"처럼 고르면 시간부터 묻는다
-    var waiting by rememberSaveable { mutableStateOf<Int?>(null) }
-    val timed = draft.time != null
-    val label = if (!timed && draft.reminder != DraftViewModel.NO_REMINDER) "전날 오전 9시"
-    else reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"
-    Box {
-        BigButton("달력 알림: $label", { open = true }, filled = false)
-        DropdownMenu(open, { open = false }) {
-            for ((minutes, name) in reminders) {
-                val before = !timed && minutes in 1..60
-                val text = when {
-                    before -> "$name (시간 정하기)"
-                    !timed && minutes == 24 * 60 -> "전날 오전 9시"
-                    else -> name
-                }
-                DropdownMenuItem(
-                    text = { Text(text, style = MaterialTheme.typography.titleMedium) },
-                    onClick = { open = false; if (before) waiting = minutes else draft.chooseReminder(minutes) },
-                )
-            }
-        }
-    }
-    if (draft.reminderPassed()) Text("이 알림은 울릴 시각이 이미 지났어요. 다른 알림을 골라 주세요.", color = MaterialTheme.colorScheme.error)
-    waiting?.let { minutes ->
-        TimePick(null, { waiting = null }, null) {
-            draft.pickTime(it)
-            draft.chooseReminder(minutes)
         }
     }
 }

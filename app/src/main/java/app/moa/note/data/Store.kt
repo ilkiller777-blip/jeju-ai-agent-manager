@@ -56,8 +56,10 @@ data class Found(
 }
 
 /**
- * 기록의 알림. 시각이 없는 날짜는 그날 오전 9시가 기준이다. 시간대가 바뀌어도 그 지역의 같은 시각에
- * 울리도록 날짜·시각을 그대로 둔다. [snooze]("10분 뒤 다시")가 있으면 그 시각이 우선한다.
+ * 기록의 알림 하나(한 기록에 여러 개). [date]·[time]은 약속, 알림은 [custom](직접 정한 시각)이거나
+ * 약속 [before]분 전([Alerts.DAY_BEFORE]는 전날 오전 9시)이다. 시각이 없는 날짜는 그날 오전 9시가 기준이다.
+ * 시간대가 바뀌어도 그 지역의 같은 시각에 울리도록 날짜·시각을 그대로 둔다.
+ * [snooze]("10분 뒤 다시")가 있으면 그 시각이 우선한다.
  */
 data class Remind(
     val rec: Long,
@@ -66,9 +68,17 @@ data class Remind(
     val before: Int,
     val snooze: Long? = null,
     val fired: Boolean = false,
+    val custom: LocalDateTime? = null,
+    val id: Long = 0,
 ) {
-    fun at(zone: ZoneId): Long =
-        snooze ?: (date.atTime(time ?: DAY_START).atZone(zone).toInstant().toEpochMilli() - before * 60_000L)
+    fun at(zone: ZoneId): Long = snooze ?: when {
+        custom != null -> custom.atZone(zone).toInstant().toEpochMilli()
+        before == Alerts.DAY_BEFORE -> Alerts.dayAt(date).atZone(zone).toInstant().toEpochMilli()
+        else -> date.atTime(time ?: DAY_START).atZone(zone).toInstant().toEpochMilli() - before * 60_000L
+    }
+
+    val isDayBefore get() = custom == null && (before == Alerts.DAY_BEFORE || (time == null && before == 24 * 60))
+    val isHourBefore get() = custom == null && time != null && before == Alerts.HOUR_BEFORE
 
     companion object {
         val DAY_START: LocalTime = LocalTime.of(9, 0)
@@ -84,7 +94,7 @@ class Hit(val rec: Rec, val matched: Int)
  * rec과 결합해 지운 기록이 나오지 않게 한다. id는 AUTOINCREMENT라 다시 쓰이지 않는다.
  */
 class Store(private val context: Context, private val name: String = "moa.db") :
-    SQLiteOpenHelper(context, name, null, 3) {
+    SQLiteOpenHelper(context, name, null, 4) {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -97,10 +107,10 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         )
         db.execSQL("CREATE INDEX rec_ts ON rec(ts)")
         db.execSQL(CREATE_IDX)
-        onUpgrade(db, 1, 3)
+        onUpgrade(db, 1, 4)
     }
 
-    /** 1 → 2 → 3: 열과 표를 더하기만 하므로 기존 기록과 색인은 그대로다. */
+    /** 1 → 2 → 3 → 4: 열과 표를 더하고 알림 표를 옮길 뿐이라 기존 기록·색인·알림은 그대로다. */
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE rec ADD COLUMN ext TEXT")
@@ -118,6 +128,22 @@ class Store(private val context: Context, private val name: String = "moa.db") :
             )
             // 같은 알림을 두 번 처리하지 않기 위한 표시. 글이 아니라 해시만 둔다
             db.execSQL("CREATE TABLE seen(hash TEXT PRIMARY KEY, at INTEGER NOT NULL)")
+        }
+        if (oldVersion < 4) {
+            // 기록마다 알림 하나였던 것을 여러 개로
+            db.execSQL("ALTER TABLE remind RENAME TO remind3")
+            db.execSQL(
+                "CREATE TABLE remind(id INTEGER PRIMARY KEY AUTOINCREMENT, rec INTEGER NOT NULL, date TEXT NOT NULL, " +
+                    "time TEXT, before INTEGER NOT NULL, snooze INTEGER, fired INTEGER NOT NULL DEFAULT 0, custom TEXT)",
+            )
+            db.execSQL(
+                "INSERT INTO remind(rec, date, time, before, snooze, fired) " +
+                    "SELECT rec, date, time, before, snooze, fired FROM remind3",
+            )
+            db.execSQL("DROP TABLE remind3")
+            db.execSQL("CREATE INDEX remind_rec ON remind(rec)")
+            // 기록과 달력 일정의 연결. 일정 내용은 달력에만 있다
+            db.execSQL("CREATE TABLE link(rec INTEGER NOT NULL, event INTEGER NOT NULL, PRIMARY KEY(rec, event))")
         }
     }
 
@@ -174,6 +200,7 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         writableDatabase.delete("rec", "id=?", args)
         writableDatabase.delete("found", "rec=?", args)
         writableDatabase.delete("remind", "rec=?", args)
+        writableDatabase.delete("link", "rec=?", args)
     }
 
     /** 고치기 = 새로 넣고 옛것 지우기. 처음 저장한 시각은 유지한다. */
@@ -181,8 +208,8 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         get(id)?.let { old ->
             writableDatabase.delete("rec", "id=?", arrayOf(id.toString())) // ext가 겹치지 않게 먼저 지운다
             insert(old.ts, old.kind, title, old.source, body, old.ext, old.seq).also { new ->
-                // 알림과 찾은 약속은 새 id로 옮긴다
-                for (table in listOf("found", "remind")) {
+                // 알림, 찾은 약속, 달력 연결은 새 id로 옮긴다
+                for (table in listOf("found", "remind", "link")) {
                     writableDatabase.execSQL("UPDATE $table SET rec=? WHERE rec=?", arrayOf<Any>(new, id))
                 }
             }
@@ -344,7 +371,7 @@ class Store(private val context: Context, private val name: String = "moa.db") :
 
     fun deleteKind(kind: String): Int = transaction {
         val count = writableDatabase.delete("rec", "kind=?", arrayOf(kind))
-        for (table in listOf("found", "remind")) writableDatabase.execSQL("DELETE FROM $table WHERE rec NOT IN (SELECT id FROM rec)")
+        for (table in listOf("found", "remind", "link")) writableDatabase.execSQL("DELETE FROM $table WHERE rec NOT IN (SELECT id FROM rec)")
         count
     }
 
@@ -395,6 +422,24 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         writableDatabase.delete("found", "id=?", arrayOf(id.toString()))
     }
 
+    /** 그 기록에서 나온 약속. */
+    fun founds(rec: Long): List<Found> = foundList("f.rec = $rec")
+
+    fun moveFound(id: Long, date: LocalDate, time: LocalTime?) =
+        writableDatabase.execSQL("UPDATE found SET date=?, time=? WHERE id=?", arrayOf<Any?>(date.toString(), time?.toString(), id))
+
+    // --- 달력 연결 ---
+
+    fun link(rec: Long, event: Long) =
+        writableDatabase.execSQL("INSERT OR IGNORE INTO link(rec, event) VALUES(?, ?)", arrayOf<Any>(rec, event))
+
+    fun unlink(rec: Long, event: Long) {
+        writableDatabase.delete("link", "rec=? AND event=?", arrayOf(rec.toString(), event.toString()))
+    }
+
+    fun links(rec: Long): List<Long> = readableDatabase.rawQuery("SELECT event FROM link WHERE rec = $rec ORDER BY event", null)
+        .use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+
     fun seen(hash: String): Boolean =
         readableDatabase.rawQuery("SELECT 1 FROM seen WHERE hash=?", arrayOf(hash)).use { it.moveToFirst() }
 
@@ -405,24 +450,33 @@ class Store(private val context: Context, private val name: String = "moa.db") :
 
     // --- 알림 ---
 
-    fun setRemind(r: Remind) {
-        writableDatabase.insertWithOnConflict(
+    /** [Remind.id]가 0이면 새로 넣고, 아니면 그 알림을 바꾼다. 저장한 것(id 포함)을 돌려준다. */
+    fun setRemind(r: Remind): Remind {
+        val id = writableDatabase.insertWithOnConflict(
             "remind",
             null,
             ContentValues().apply {
+                if (r.id != 0L) put("id", r.id)
                 put("rec", r.rec)
                 put("date", r.date.toString())
                 put("time", r.time?.toString())
                 put("before", r.before)
                 put("snooze", r.snooze)
                 put("fired", if (r.fired) 1 else 0)
+                put("custom", r.custom?.toString())
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
+        return r.copy(id = id)
     }
 
-    fun reminds(rec: Long? = null): List<Remind> = readableDatabase.rawQuery(
-        "SELECT rec, date, time, before, snooze, fired FROM remind" + (rec?.let { " WHERE rec = $it" } ?: ""),
+    fun reminds(rec: Long? = null): List<Remind> = remindList(rec?.let { "rec = $it" })
+
+    /** 알림 하나. */
+    fun alert(id: Long): Remind? = remindList("id = $id").firstOrNull()
+
+    private fun remindList(where: String?): List<Remind> = readableDatabase.rawQuery(
+        "SELECT rec, date, time, before, snooze, fired, custom, id FROM remind" + (where?.let { " WHERE $it" } ?: "") + " ORDER BY id",
         null,
     ).use { c ->
         buildList {
@@ -430,12 +484,15 @@ class Store(private val context: Context, private val name: String = "moa.db") :
                 Remind(
                     c.getLong(0), LocalDate.parse(c.getString(1)), c.getString(2)?.let(LocalTime::parse), c.getInt(3),
                     if (c.isNull(4)) null else c.getLong(4), c.getInt(5) == 1,
+                    c.getString(6)?.let(LocalDateTime::parse), c.getLong(7),
                 ),
             )
         }
     }
 
-    fun remind(rec: Long): Remind? = reminds(rec).firstOrNull()
+    fun deleteAlert(id: Long) {
+        writableDatabase.delete("remind", "id=?", arrayOf(id.toString()))
+    }
 
     fun deleteRemind(rec: Long) {
         writableDatabase.delete("remind", "rec=?", arrayOf(rec.toString()))

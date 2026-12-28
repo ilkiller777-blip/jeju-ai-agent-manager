@@ -11,6 +11,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.moa.note.core.Query
 import app.moa.note.core.QueryParser
+import app.moa.note.data.Appointment
+import app.moa.note.data.Appointments
 import app.moa.note.data.Bench
 import app.moa.note.data.CalendarRepo
 import app.moa.note.data.ChatSummary
@@ -19,11 +21,12 @@ import app.moa.note.data.Handoff
 import app.moa.note.data.Kind
 import app.moa.note.data.Export
 import app.moa.note.data.Rec
+import app.moa.note.data.Picks
 import app.moa.note.data.Result
 import app.moa.note.data.Search
+import app.moa.note.data.Target
 import app.moa.note.core.DateParser
 import app.moa.note.data.Found
-import app.moa.note.data.Remind
 import app.moa.note.notify.Alarms
 import app.moa.note.notify.Finder
 import app.moa.note.notify.Notices
@@ -85,7 +88,7 @@ data class DetailState(
     val nearby: List<Result> = emptyList(),
     /** 검색에서 열었을 때 칠해 보여 줄 낱말 */
     val keywords: List<String> = emptyList(),
-    val remind: Remind? = null,
+    val appointments: Appointments = Appointments(),
     /** 알림을 새로 넣을 때 미리 채울 날짜·시각 */
     val suggested: Pair<LocalDate, LocalTime?>? = null,
 )
@@ -197,8 +200,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val parsed = DateParser.parse(rec.body, LocalDateTime.ofInstant(Instant.ofEpochMilli(rec.ts), zone))
         return DetailState(
             rec, store.related(rec), previous, next, Search.nearby(store, events, rec, zone),
-            remind = store.remind(rec.id), suggested = parsed?.let { it.date to it.time },
+            appointments = Appointment.load(getApplication(), store, rec), suggested = parsed?.let { it.date to it.time },
         )
+    }
+
+    /** 앱으로 돌아왔거나 달력 권한이 바뀐 뒤. */
+    fun refreshDetail() {
+        val shown = detail ?: return
+        if ((screen as? Screen.Detail)?.id == shown.rec.id) open(shown.rec.id, shown.keywords)
+    }
+
+    /** "시간·알림" 저장. 안 되면 [onDone]에 까닭. */
+    fun changeAppointment(id: Long, target: Target, date: LocalDate, time: LocalTime?, picks: Picks, onDone: (String?) -> Unit) {
+        val keywords = detail?.keywords.orEmpty()
+        viewModelScope.launch {
+            val app = getApplication<App>()
+            val changed = withContext(Dispatchers.IO) {
+                runCatching { store.get(id)?.let { Appointment.change(app, store, it, target, date, time, picks) } }.getOrNull()
+            }
+            val error = if (changed == null) "저장하지 못했어요. 저장 공간을 확인해 주세요." else changed.error
+            if (changed != null && error == null) {
+                Finder.changed(app) // 위젯과 첫 화면
+                message = changed.warning ?: if (target == Target.Memo && !Notices.allowed(app)) {
+                    "저장했어요. 알림이 꺼져 있어 울리지 않아요."
+                } else "저장했어요."
+                if ((screen as? Screen.Detail)?.id == id) open(changed.rec, keywords)
+            }
+            onDone(error)
+        }
     }
 
     /** 고른 결과를 GPT에 넘기기 전 미리보기 화면으로. 앞의 [checked]개가 선택된 상태. 아직 아무것도 나가지 않는다. */
@@ -271,7 +300,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val done = withContext(Dispatchers.IO) {
                 runCatching {
                     val app = getApplication<App>()
-                    val alerts = store.reminds().map { it.rec }
+                    val alerts = store.reminds()
                     val items = if (auto) store.pending() else emptyList()
                     if (chats) store.deleteChats()
                     if (auto) {
@@ -280,7 +309,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         Finder.forget()
                         Finder.changed(app)
                     }
-                    alerts.filter { store.get(it) == null }.forEach { Alarms.cancel(app, it) }
+                    alerts.filter { store.get(it.rec) == null }.forEach { Alarms.cancel(app, it) }
                     store.purge()
                 }.isSuccess
             }
@@ -295,8 +324,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 val app = getApplication<App>()
                 store.pending().filter { it.rec == id }.forEach { Notices.cancelFound(app, it.id) }
+                Alarms.remove(app, id)
                 store.delete(id)
-                Alarms.cancel(app, id)
                 Finder.changed(app)
             }
             screen = Screen.Home
@@ -308,18 +337,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { Finder.settle(getApplication(), id, Found.DISMISSED) }
             search()
-        }
-    }
-
-    /** [before]가 null이면 알림을 지운다. */
-    fun setRemind(id: Long, date: LocalDate?, time: LocalTime?, before: Int?) {
-        viewModelScope.launch {
-            val remind = withContext(Dispatchers.IO) {
-                val app = getApplication<App>()
-                if (date == null || before == null) Alarms.remove(app, id) else Alarms.set(app, Remind(id, date, time, before))
-                store.remind(id)
-            }
-            if (detail?.rec?.id == id) detail = detail?.copy(remind = remind)
         }
     }
 

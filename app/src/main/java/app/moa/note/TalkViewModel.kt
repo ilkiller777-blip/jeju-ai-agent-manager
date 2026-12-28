@@ -89,7 +89,7 @@ class TalkViewModel(app: Application, private val saved: SavedStateHandle) : And
     }
 
     private fun reset() {
-        for (key in listOf("call", "talkTitle", "talkTime", "timeKnown", "savedRec", "picking", "added", "plain", "filled")) {
+        for (key in listOf("call", "talkTitle", "talkTime", "timeKnown", "savedRec", "picking", "added", "events", "plain", "filled")) {
             saved.remove<Any>(key)
         }
         call = false
@@ -141,9 +141,18 @@ class TalkViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     fun key(c: Candidate) = "${c.date} ${c.time} ${c.sentence}"
 
-    fun markAdded(c: Candidate) {
+    /** [event]는 방금 달력에 넣은 일정. 대화를 저장했으면 바로, 아니면 저장할 때 그 기록에 잇는다. */
+    fun markAdded(c: Candidate, event: Long? = null) {
         added = added + key(c)
         saved["added"] = ArrayList(added)
+        if (event == null) return
+        saved["events"] = (saved.get<LongArray>("events") ?: longArrayOf()) + event
+        savedRec?.let(::link)
+    }
+
+    private fun link(rec: Long) {
+        val app = getApplication<App>()
+        saved.get<LongArray>("events")?.forEach { runCatching { app.store.link(rec, it) } }
     }
 
     val source: String get() = if (call) "통화" else "대화"
@@ -166,6 +175,7 @@ class TalkViewModel(app: Application, private val saved: SavedStateHandle) : And
             else {
                 savedRec = id
                 saved["savedRec"] = id
+                link(id)
             }
         }
     }

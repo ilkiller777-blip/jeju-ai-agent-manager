@@ -55,7 +55,7 @@ class ShareActivity : ComponentActivity() {
                     ).show()
                     if (picking == null) finishAndRemoveTask()
                     else {
-                        talk.candidates.getOrNull(picking)?.let(talk::markAdded)
+                        talk.candidates.getOrNull(picking)?.let { talk.markAdded(it, draft.eventId) }
                         talk.pick(null)
                     }
                 }

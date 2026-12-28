@@ -171,7 +171,7 @@ class TalkFlowTest {
             return draft
         }
         assertNull(add().notice)
-        assertEquals("달력에 이미 있는 일정이에요.", add().notice)
+        assertEquals("달력에 이미 있는 일정이에요. 알림은 바꾸지 않았어요.", add().notice)
         assertEquals(1, calendar.events.size)
         assertEquals(0L, app.store.totals().first)
     }
