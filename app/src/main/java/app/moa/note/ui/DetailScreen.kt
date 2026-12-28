@@ -61,6 +61,7 @@ fun DetailScreen(
     onEdit: (Rec) -> Unit,
     onOpen: (Result) -> Unit,
     onHandoff: (List<Result>) -> Unit,
+    reminder: @Composable () -> Unit = {},
 ) {
     var askDelete by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableIntStateOf(1) }
@@ -114,6 +115,7 @@ fun DetailScreen(
             }
         }
         if (pages < ranges.size) BigButton("이어서 보기", { pages++ }, filled = false)
+        reminder()
         BigButton(
             "GPT에게 넘기기",
             {

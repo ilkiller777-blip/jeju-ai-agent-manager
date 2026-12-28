@@ -8,6 +8,10 @@ import android.database.sqlite.SQLiteOpenHelper
 import app.moa.note.core.Codec
 import app.moa.note.core.Grams
 import app.moa.note.core.QueryParser
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 
 object Kind {
     const val MEMO = "memo"
@@ -16,6 +20,8 @@ object Kind {
     const val CHAT = "chat"
     /** 통화·대화를 글로 옮긴 것. ts는 대화한 시각. */
     const val VOICE = "voice"
+    /** 알림에서 읽은 받은 메시지. ts는 받은 시각. */
+    const val MSG = "msg"
 }
 
 /** [ext]는 가져온 대화의 고유 값("gpt:대화:질문"), [seq]는 그 대화 안의 순서. */
@@ -30,6 +36,45 @@ data class Rec(
     val seq: Int = 0,
 )
 
+/** 메시지에서 찾은 약속 한 건. [title]은 상대/방 이름, [state]는 [Found.NEW] 등. */
+data class Found(
+    val id: Long,
+    val rec: Long,
+    val date: LocalDate,
+    val time: LocalTime?,
+    val state: String,
+    val sentence: String,
+    val title: String,
+    val source: String,
+    val ts: Long,
+) {
+    companion object {
+        const val NEW = "new"
+        const val ADDED = "added"
+        const val DISMISSED = "dismissed"
+    }
+}
+
+/**
+ * 기록의 알림. 시각이 없는 날짜는 그날 오전 9시가 기준이다. 시간대가 바뀌어도 그 지역의 같은 시각에
+ * 울리도록 날짜·시각을 그대로 둔다. [snooze]("10분 뒤 다시")가 있으면 그 시각이 우선한다.
+ */
+data class Remind(
+    val rec: Long,
+    val date: LocalDate,
+    val time: LocalTime?,
+    val before: Int,
+    val snooze: Long? = null,
+    val fired: Boolean = false,
+) {
+    fun at(zone: ZoneId): Long =
+        snooze ?: (date.atTime(time ?: DAY_START).atZone(zone).toInstant().toEpochMilli() - before * 60_000L)
+
+    companion object {
+        val DAY_START: LocalTime = LocalTime.of(9, 0)
+    }
+}
+
 class ChatStats(val count: Int, val first: Long, val last: Long)
 
 class Hit(val rec: Rec, val matched: Int)
@@ -39,7 +84,7 @@ class Hit(val rec: Rec, val matched: Int)
  * rec과 결합해 지운 기록이 나오지 않게 한다. id는 AUTOINCREMENT라 다시 쓰이지 않는다.
  */
 class Store(private val context: Context, private val name: String = "moa.db") :
-    SQLiteOpenHelper(context, name, null, 2) {
+    SQLiteOpenHelper(context, name, null, 3) {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -52,15 +97,27 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         )
         db.execSQL("CREATE INDEX rec_ts ON rec(ts)")
         db.execSQL(CREATE_IDX)
-        onUpgrade(db, 1, 2)
+        onUpgrade(db, 1, 3)
     }
 
-    /** 1 → 2: 열을 더하기만 하므로 기존 기록과 색인은 그대로다. */
+    /** 1 → 2 → 3: 열과 표를 더하기만 하므로 기존 기록과 색인은 그대로다. */
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE rec ADD COLUMN ext TEXT")
             db.execSQL("ALTER TABLE rec ADD COLUMN seq INTEGER NOT NULL DEFAULT 0")
             db.execSQL("CREATE UNIQUE INDEX rec_ext ON rec(ext)")
+        }
+        if (oldVersion < 3) {
+            db.execSQL(
+                "CREATE TABLE found(id INTEGER PRIMARY KEY AUTOINCREMENT, rec INTEGER NOT NULL, date TEXT NOT NULL, " +
+                    "time TEXT, state TEXT NOT NULL, sentence TEXT NOT NULL)",
+            )
+            db.execSQL(
+                "CREATE TABLE remind(rec INTEGER PRIMARY KEY, date TEXT NOT NULL, time TEXT, before INTEGER NOT NULL, " +
+                    "snooze INTEGER, fired INTEGER NOT NULL DEFAULT 0)",
+            )
+            // 같은 알림을 두 번 처리하지 않기 위한 표시. 글이 아니라 해시만 둔다
+            db.execSQL("CREATE TABLE seen(hash TEXT PRIMARY KEY, at INTEGER NOT NULL)")
         }
     }
 
@@ -112,15 +169,23 @@ class Store(private val context: Context, private val name: String = "moa.db") :
     private fun index(id: Long, title: String, body: String) =
         writableDatabase.execSQL("INSERT INTO idx(docid, t) VALUES(?, ?)", arrayOf<Any>(id, Grams.index("$title\n$body")))
 
-    fun delete(id: Long) {
-        writableDatabase.delete("rec", "id=?", arrayOf(id.toString()))
+    fun delete(id: Long): Unit = transaction {
+        val args = arrayOf(id.toString())
+        writableDatabase.delete("rec", "id=?", args)
+        writableDatabase.delete("found", "rec=?", args)
+        writableDatabase.delete("remind", "rec=?", args)
     }
 
     /** 고치기 = 새로 넣고 옛것 지우기. 처음 저장한 시각은 유지한다. */
     fun edit(id: Long, title: String, body: String): Long? = transaction {
         get(id)?.let { old ->
-            delete(id) // ext가 겹치지 않게 먼저 지운다
-            insert(old.ts, old.kind, title, old.source, body, old.ext, old.seq)
+            writableDatabase.delete("rec", "id=?", arrayOf(id.toString())) // ext가 겹치지 않게 먼저 지운다
+            insert(old.ts, old.kind, title, old.source, body, old.ext, old.seq).also { new ->
+                // 알림과 찾은 약속은 새 id로 옮긴다
+                for (table in listOf("found", "remind")) {
+                    writableDatabase.execSQL("UPDATE $table SET rec=? WHERE rec=?", arrayOf<Any>(new, id))
+                }
+            }
         }
     }
 
@@ -128,8 +193,12 @@ class Store(private val context: Context, private val name: String = "moa.db") :
         readableDatabase.rawQuery("SELECT $COLS FROM rec r WHERE id=?", arrayOf(id.toString()))
             .use { if (it.moveToFirst()) it.rec() else null }
 
-    fun recent(limit: Int = 100, chat: Boolean? = null): List<Rec> =
-        list("SELECT $COLS FROM rec r WHERE ${kindFilter(chat)} ORDER BY ts DESC, id DESC LIMIT $limit")
+    /** [quiet]면 약속이 없는 받은 메시지(찾기용)는 뺀다. */
+    fun recent(limit: Int = 100, chat: Boolean? = null, quiet: Boolean = false): List<Rec> {
+        val shown = if (!quiet) "" else
+            " AND (r.kind != '${Kind.MSG}' OR r.id IN (SELECT rec FROM found WHERE state != '${Found.DISMISSED}'))"
+        return list("SELECT $COLS FROM rec r WHERE ${kindFilter(chat)}$shown ORDER BY ts DESC, id DESC LIMIT $limit")
+    }
 
     fun byExt(ext: String): Rec? =
         list("SELECT $COLS FROM rec r WHERE ext=?", ext).firstOrNull()
@@ -182,8 +251,9 @@ class Store(private val context: Context, private val name: String = "moa.db") :
      * 일치한 낱말 수가 많은 순, 같으면 최신순. 낱말이 없으면 기간 안의 기록 전부. [from] 이상 [until] 미만.
      * [chat]: true면 가져온 대화만, false면 그 밖의 기록만.
      */
-    fun search(keywords: List<String>, from: Long? = null, until: Long? = null, limit: Int = 50, chat: Boolean? = null, voice: Boolean = false): List<Hit> {
+    fun search(keywords: List<String>, from: Long? = null, until: Long? = null, limit: Int = 50, chat: Boolean? = null, voice: Boolean = false, msg: Boolean? = null): List<Hit> {
         var where = "${period(from, until)} AND ${kindFilter(chat)}"
+        if (msg != null) where += " AND r.kind ${if (msg) "=" else "!="} '${Kind.MSG}'"
         if (voice) where += " AND r.kind = '${Kind.VOICE}'"
         val sql = if (keywords.isEmpty()) {
             "SELECT $COLS, 0 FROM rec r WHERE $where ORDER BY r.ts DESC, r.id DESC LIMIT $limit"
@@ -270,7 +340,106 @@ class Store(private val context: Context, private val name: String = "moa.db") :
     fun chatCount(): Long = readableDatabase.rawQuery("SELECT COUNT(*) FROM rec r WHERE ${kindFilter(true)}", null)
         .use { it.moveToFirst(); it.getLong(0) }
 
-    fun deleteChats(): Int = writableDatabase.delete("rec", "kind=?", arrayOf(Kind.CHAT))
+    fun deleteChats(): Int = deleteKind(Kind.CHAT)
+
+    fun deleteKind(kind: String): Int = transaction {
+        val count = writableDatabase.delete("rec", "kind=?", arrayOf(kind))
+        for (table in listOf("found", "remind")) writableDatabase.execSQL("DELETE FROM $table WHERE rec NOT IN (SELECT id FROM rec)")
+        count
+    }
+
+    // --- 찾은 약속 ---
+
+    fun addFound(rec: Long, date: LocalDate, time: LocalTime?, sentence: String): Long = writableDatabase.insertOrThrow(
+        "found",
+        null,
+        ContentValues().apply {
+            put("rec", rec)
+            put("date", date.toString())
+            put("time", time?.toString())
+            put("state", Found.NEW)
+            put("sentence", sentence)
+        },
+    )
+
+    private fun foundList(where: String, vararg args: String): List<Found> = readableDatabase.rawQuery(
+        "SELECT f.id, f.rec, f.date, f.time, f.state, f.sentence, r.title, r.source, r.ts " +
+            "FROM found f JOIN rec r ON r.id = f.rec WHERE $where ORDER BY f.date, f.time, f.id",
+        args,
+    ).use { c ->
+        buildList {
+            while (c.moveToNext()) add(
+                Found(
+                    c.getLong(0), c.getLong(1), LocalDate.parse(c.getString(2)), c.getString(3)?.let(LocalTime::parse),
+                    c.getString(4), c.getString(5), c.getString(6), c.getString(7), c.getLong(8),
+                ),
+            )
+        }
+    }
+
+    fun found(id: Long): Found? = foundList("f.id = $id").firstOrNull()
+
+    /** 아직 고르지 않았고 지나지 않은 것. 지난 것은 저절로 빠진다. */
+    fun pending(now: LocalDateTime = LocalDateTime.now()): List<Found> =
+        foundList("f.state = ? AND f.date >= ?", Found.NEW, now.toLocalDate().toString())
+            .filterNot { it.time != null && it.date.atTime(it.time) < now }
+
+    /** 같은 상대의 같은 날짜·시각이 이미 있는지. */
+    fun hasFound(title: String, date: LocalDate, time: LocalTime?, except: Collection<Long> = emptyList()): Boolean =
+        foundList("r.title = ? AND f.date = ?", title, date.toString()).any { it.time == time && it.id !in except }
+
+    fun setFound(id: Long, state: String) =
+        writableDatabase.execSQL("UPDATE found SET state=? WHERE id=?", arrayOf<Any>(state, id))
+
+    fun deleteFound(id: Long) {
+        writableDatabase.delete("found", "id=?", arrayOf(id.toString()))
+    }
+
+    fun seen(hash: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM seen WHERE hash=?", arrayOf(hash)).use { it.moveToFirst() }
+
+    fun markSeen(hash: String, now: Long = System.currentTimeMillis()) {
+        writableDatabase.execSQL("INSERT OR REPLACE INTO seen(hash, at) VALUES(?, ?)", arrayOf<Any>(hash, now))
+        writableDatabase.execSQL("DELETE FROM seen WHERE at < ?", arrayOf<Any>(now - SEEN_KEEP))
+    }
+
+    // --- 알림 ---
+
+    fun setRemind(r: Remind) {
+        writableDatabase.insertWithOnConflict(
+            "remind",
+            null,
+            ContentValues().apply {
+                put("rec", r.rec)
+                put("date", r.date.toString())
+                put("time", r.time?.toString())
+                put("before", r.before)
+                put("snooze", r.snooze)
+                put("fired", if (r.fired) 1 else 0)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun reminds(rec: Long? = null): List<Remind> = readableDatabase.rawQuery(
+        "SELECT rec, date, time, before, snooze, fired FROM remind" + (rec?.let { " WHERE rec = $it" } ?: ""),
+        null,
+    ).use { c ->
+        buildList {
+            while (c.moveToNext()) add(
+                Remind(
+                    c.getLong(0), LocalDate.parse(c.getString(1)), c.getString(2)?.let(LocalTime::parse), c.getInt(3),
+                    if (c.isNull(4)) null else c.getLong(4), c.getInt(5) == 1,
+                ),
+            )
+        }
+    }
+
+    fun remind(rec: Long): Remind? = reminds(rec).firstOrNull()
+
+    fun deleteRemind(rec: Long) {
+        writableDatabase.delete("remind", "rec=?", arrayOf(rec.toString()))
+    }
 
     /**
      * 지운 글의 흔적을 없앤다. 색인을 남은 기록으로 새로 만들고(한 트랜잭션이라 중간에 꺼져도 옛 색인이 남는다),
@@ -324,6 +493,7 @@ class Store(private val context: Context, private val name: String = "moa.db") :
 
     private companion object {
         const val CHUNK = 500_000
+        const val SEEN_KEEP = 30 * 86_400_000L
         const val CREATE_IDX = "CREATE VIRTUAL TABLE idx USING fts4(content=\"\", t)"
         const val COLS = "r.id, r.ts, r.kind, r.title, r.source, " +
             "CASE WHEN length(r.body) > $CHUNK THEN NULL ELSE r.body END, r.codec, r.ext, r.seq"

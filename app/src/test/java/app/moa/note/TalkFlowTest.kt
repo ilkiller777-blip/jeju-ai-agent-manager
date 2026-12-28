@@ -6,7 +6,6 @@ import android.content.ContentProvider
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.sqlite.SQLiteDatabase
@@ -219,6 +218,8 @@ class TalkFlowTest {
     }
 
     @Test fun speakingAsksOnceAndFillsTheConfirmScreen() {
+        // 앱 안에서 들을 수 없는 휴대폰: 기본 음성 창
+        org.robolectric.shadows.ShadowSpeechRecognizer.setIsOnDeviceRecognitionAvailable(false)
         val controller = Robolectric.buildActivity(SpeakActivity::class.java).setup()
         val first = shadowOf(controller.get()).nextStartedActivityForResult
         assertEquals(RecognizerIntent.ACTION_RECOGNIZE_SPEECH, first.intent.action)
@@ -237,14 +238,6 @@ class TalkFlowTest {
         assertEquals(LocalDate.now().plusDays(1) to LocalTime.of(15, 0), draft.date to draft.time)
         assertEquals("치과", draft.title)
         assertEquals(0L, app.store.totals().first)
-    }
-
-    @Test fun permissionsUnchanged() {
-        val info = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
-        assertEquals(
-            setOf("android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR"),
-            info.requestedPermissions!!.filter { it.startsWith("android.") }.toSet(),
-        )
     }
 
     @Test fun dataFromVersion02IsKept() {

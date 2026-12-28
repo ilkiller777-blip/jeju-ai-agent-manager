@@ -17,12 +17,24 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.moa.note.data.CalendarRepo
 import app.moa.note.data.Result
+import app.moa.note.core.Candidate
+import app.moa.note.data.Found
+import app.moa.note.notify.Alarms
+import app.moa.note.notify.Finder
+import app.moa.note.notify.Notices
+import app.moa.note.speech.Listen
+import app.moa.note.ui.CompareScreen
+import app.moa.note.ui.FindScreen
+import app.moa.note.ui.FoundCard
+import app.moa.note.ui.RemindSection
+import app.moa.note.ui.VoiceScreen
 import app.moa.note.ui.DetailScreen
 import app.moa.note.ui.DraftScreen
 import app.moa.note.ui.EXPORT_TYPES
@@ -35,10 +47,20 @@ import app.moa.note.ui.StorageScreen
 import app.moa.note.ui.formatDate
 import app.moa.note.ui.toDate
 import app.moa.note.widget.MoaWidget
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import kotlin.concurrent.thread
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_INBOX = "app.moa.note.INBOX"
+        const val ACTION_ADD = "app.moa.note.ADD"
+        const val ACTION_OPEN = "app.moa.note.OPEN"
+    }
+
     private val model: MainViewModel by viewModels()
     private val draft: DraftViewModel by viewModels()
 
@@ -48,6 +70,8 @@ class MainActivity : ComponentActivity() {
     private var request by mutableStateOf<String?>(null)
     private var focusSearch by mutableStateOf(0)
     private var hideTitles by mutableStateOf(false)
+    /** 찾기용 말하기 화면 */
+    private var listening by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,6 +79,7 @@ class MainActivity : ComponentActivity() {
         // 앱이 꺼졌다 다시 켜진 경우, 작성 중이던 글이 있으면 그 화면으로
         if (savedInstanceState?.getBoolean("drafting") == true && draft.started) model.screen = Screen.Draft
         hideTitles = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(MoaWidget.HIDE_TITLES, false)
+        listening = savedInstanceState?.getBoolean("listening") == true
         if (savedInstanceState == null) handle(intent)
         setContent {
             MoaTheme {
@@ -80,6 +105,16 @@ class MainActivity : ComponentActivity() {
                         model.open(r.recId, words)
                     } else toast("${formatDate(r.ts.toDate())} · ${r.title}")
                 }
+                val inbox by Finder.changes.collectAsState()
+                LaunchedEffect(inbox) { if (inbox > 0) model.search() }
+                val systemSearch = {
+                    try {
+                        voice.launch(speechIntent("무엇을 찾을까요?"))
+                    } catch (e: ActivityNotFoundException) {
+                        toast("이 휴대폰에서는 음성 입력을 쓸 수 없어요. 글자로 입력해 주세요.")
+                        focusSearch++
+                    }
+                }
                 LaunchedEffect(model.message) {
                     model.message?.let { toast(it); model.message = null }
                 }
@@ -95,7 +130,13 @@ class MainActivity : ComponentActivity() {
                     if (model.screen == Screen.Handoff && from != null) model.screen = from else goHome()
                 }
 
-                when (val screen = model.screen) {
+                if (listening) VoiceScreen(
+                    prompt = "무엇을 찾을까요?",
+                    onText = { listening = false; model.search(it) },
+                    onType = { listening = false; focusSearch++ },
+                    onCancel = { listening = false },
+                    onSystemWindow = { listening = false; systemSearch() },
+                ) else when (val screen = model.screen) {
                     Screen.Home -> HomeScreen(
                         query = model.query,
                         state = model.home,
@@ -103,11 +144,20 @@ class MainActivity : ComponentActivity() {
                         showCalendarButton = !calendarAllowed,
                         onQuery = { model.search(it, wait = 300) },
                         onMic = {
-                            val intent = speechIntent("무엇을 찾을까요?")
-                            try {
-                                voice.launch(intent)
-                            } catch (e: ActivityNotFoundException) {
-                                toast("이 휴대폰에서는 음성 입력을 쓸 수 없어요. 글자로 입력해 주세요.")
+                            stopSpeaking()
+                            if (Listen.useSystemWindow(this)) systemSearch() else listening = true
+                        },
+                        onFind = { model.screen = Screen.Find },
+                        inbox = model.found.takeIf { it.isNotEmpty() }?.let { items ->
+                            {
+                                FoundCard(
+                                    items,
+                                    model.foundExpanded,
+                                    onExpand = { model.foundExpanded = true },
+                                    onAdd = { addFound(it.id) },
+                                    onDismiss = { model.dismissFound(it.id) },
+                                    onOpen = { model.open(it.rec) },
+                                )
                             }
                         },
                         onSpeak = { if (speaking) stopSpeaking() else speak(model.home, model.filter) },
@@ -140,6 +190,16 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpen = openResult,
                             onHandoff = { results -> model.openHandoff(results, checked = 1) },
+                            reminder = {
+                                model.detail?.takeIf { it.rec.id == screen.id }?.let { d ->
+                                    RemindSection(
+                                        d.remind,
+                                        d.suggested,
+                                        onSet = { date, time, before -> model.setRemind(screen.id, date, time, before) },
+                                        onRemove = { model.setRemind(screen.id, null, null, null) },
+                                    )
+                                }
+                            },
                         )
                     }
 
@@ -178,6 +238,14 @@ class MainActivity : ComponentActivity() {
                         })
                     }
 
+                    Screen.Compare -> CompareScreen(onBack = { model.openStorage() })
+
+                    Screen.Find -> FindScreen(
+                        onBack = ::goHome,
+                        onDeleteAll = { model.cleanUp(chats = false, auto = true) },
+                        cleaning = model.cleaning,
+                    )
+
                     Screen.Storage -> StorageScreen(
                         state = model.storage,
                         onBack = ::goHome,
@@ -192,6 +260,8 @@ class MainActivity : ComponentActivity() {
                         onAllowCalendar = { permission.launch(CalendarRepo.PERMISSIONS) },
                         onPurge = { model.cleanUp(chats = false) },
                         onDeleteChats = { model.cleanUp(chats = true) },
+                        onFind = { model.screen = Screen.Find },
+                        onCompare = { model.screen = Screen.Compare },
                         onExport = {
                             try {
                                 export.launch("모아-기록-${LocalDate.now()}.md")
@@ -214,13 +284,37 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent) {
         val action = intent.action?.takeIf { it.startsWith("app.moa.note.") } ?: return
         if (model.screen == Screen.Draft && draft.dirty) return
-        if (action == MoaWidget.ACTION_MEMO) {
+        listening = false
+        val id = intent.getLongExtra(Notices.EXTRA_ID, -1)
+        if (action == ACTION_ADD) {
+            addFound(id)
+        } else if (action == ACTION_OPEN) {
+            model.open(id)
+        } else if (action == ACTION_INBOX) {
+            model.foundExpanded = true
+            model.screen = Screen.Home
+            model.search("")
+        } else if (action == MoaWidget.ACTION_MEMO) {
             draft.startNew("", "메모")
             model.screen = Screen.Draft
         } else {
             goHome()
             request = action
         }
+    }
+
+    /** 찾은 약속의 확인 화면을 연다. 달력에는 거기서 버튼을 눌러야 들어간다. */
+    private fun addFound(id: Long) {
+        val f = (application as App).store.found(id)
+        if (f == null || f.state != Found.NEW) {
+            toast("이미 처리했거나 지운 약속이에요")
+            goHome()
+            return
+        }
+        Notices.cancelFound(this, id)
+        val spoken = LocalDateTime.ofInstant(Instant.ofEpochMilli(f.ts), ZoneId.systemDefault())
+        draft.startEvent(Candidate(f.sentence, f.date, f.time), f.source, spoken, found = f.id, party = f.title)
+        model.screen = Screen.Draft
     }
 
     private fun hideTitles(hide: Boolean) {
@@ -240,11 +334,15 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         calendarAllowed = CalendarRepo.canRead(this)
         model.search() // 공유로 저장한 것, 달력 변경을 반영
+        val app = applicationContext
+        // 강제 종료 등으로 사라진 알람을 다시 건다
+        thread { runCatching { Alarms.restore(app) } }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("drafting", model.screen == Screen.Draft)
+        outState.putBoolean("listening", listening)
     }
 
     override fun onStop() {

@@ -13,6 +13,12 @@ import app.moa.note.core.Candidate
 import app.moa.note.core.DateParser
 import app.moa.note.data.CalendarInfo
 import app.moa.note.data.CalendarRepo
+import app.moa.note.data.Found
+import app.moa.note.data.Remind
+import app.moa.note.notify.Alarms
+import app.moa.note.notify.Finder
+import app.moa.note.notify.Notices
+import app.moa.note.ui.alertChoices
 import app.moa.note.data.Kind
 import app.moa.note.ui.formatDate
 import app.moa.note.ui.formatTime
@@ -50,6 +56,11 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
     var calendarOnly by mutableStateOf(saved.get<Boolean>("calendarOnly") ?: false)
         private set
 
+    /** "찾은 약속"에서 온 경우 그 항목. 달력에 넣으면 '넣음'으로 표시한다. */
+    private var foundId: Long? = saved["foundId"]
+    /** 메모 알림으로 직접 고른 값. 안 골랐으면 [alert]가 정한다. */
+    private var alertChoice by mutableStateOf(saved.get<Int>("alert"))
+
     var calendars by mutableStateOf(emptyList<CalendarInfo>())
         private set
     var calendarId by mutableStateOf<Long?>(null)
@@ -72,6 +83,24 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         prefs.edit().putInt("reminder", minutes).apply()
     }
 
+    /**
+     * "메모만 저장"할 때의 알림(몇 분 전, [NO_REMINDER]면 없음). 앞으로 올 날짜+시각이면 30분 전
+     * (30분이 안 남았으면 그 시각), 그 밖에는 없음이 기본. 지난 시각의 알림은 없음.
+     */
+    fun alert(now: Long = System.currentTimeMillis()): Int {
+        val day = date ?: return NO_REMINDER
+        val at = time
+        fun ahead(before: Int) = Remind(0, day, at, before).at(ZoneId.systemDefault()) > now
+        val chosen = alertChoice?.takeIf { c -> alertChoices(at != null).any { it.first == c } }
+            ?: if (at == null) NO_REMINDER else if (ahead(30)) 30 else 0
+        return if (chosen != NO_REMINDER && ahead(chosen)) chosen else NO_REMINDER
+    }
+
+    fun chooseAlert(before: Int) {
+        alertChoice = before
+        saved["alert"] = before
+    }
+
     val started: Boolean get() = saved["started"] ?: false
     val dirty: Boolean get() = text.trim() != original.trim()
 
@@ -89,15 +118,18 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
     }
 
     /** 약속 후보 확인. 날짜는 대화 시각 기준으로 이미 정해져 있어 글을 고쳐도 바꾸지 않는다. */
-    fun startEvent(candidate: Candidate, from: String, spoken: LocalDateTime) {
+    fun startEvent(candidate: Candidate, from: String, spoken: LocalDateTime, found: Long? = null, party: String? = null) {
         reset(null, from)
+        foundId = found
+        saved["foundId"] = found
         calendarOnly = true
         saved["calendarOnly"] = true
         original = candidate.sentence
         saved["original"] = original
         text = candidate.sentence
         saved["text"] = text
-        changeTitle(DateParser.suggestTitle(candidate.sentence, spoken))
+        val suggested = DateParser.suggestTitle(candidate.sentence, spoken)
+        changeTitle(if (party == null) suggested else "$party · $suggested".take(40))
         markDateTouched()
         setWhen(candidate.date, candidate.time)
     }
@@ -131,6 +163,10 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         saved["inCalendar"] = false
         calendarOnly = false
         saved["calendarOnly"] = false
+        foundId = null
+        saved["foundId"] = null
+        alertChoice = null
+        saved["alert"] = null
         reminder = prefs.getInt("reminder", 30)
         title = ""
         date = null
@@ -209,13 +245,21 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
         val app = getApplication<App>()
         val minutes = if (at == null && reminder != NO_REMINDER) ALL_DAY_REMINDER else reminder
         notice = null
+        val found = foundId
+        val alert = if (!toCalendar && id == null) alert() else NO_REMINDER
         saveJob = viewModelScope.launch {
             var failure = "저장하지 못했어요. 저장 공간을 확인해 주세요."
             var warning: String? = null
             val result = withContext(Dispatchers.IO) {
                 var eventId: Long? = null
                 runCatching {
-                    if (id != null) return@runCatching app.store.edit(id, name, body)
+                    if (id != null) return@runCatching app.store.edit(id, name, body)?.also { new ->
+                        // 알림은 고친 기록으로 옮겨 다시 건다
+                        runCatching {
+                            Alarms.cancel(app, id)
+                            app.store.remind(new)?.let { Alarms.set(app, it) }
+                        }.onFailure { warning = "고쳤지만 알림은 다시 걸지 못했어요." }
+                    }
                     var stored = body
                     if (toCalendar) {
                         val times = CalendarRepo.times(day!!, at, ZoneId.systemDefault())
@@ -242,7 +286,13 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                         source == "메모" || source == "말로" -> Kind.MEMO
                         else -> Kind.SHARE
                     }
-                    app.store.insert(System.currentTimeMillis(), kind, name, source, stored)
+                    val new = app.store.insert(System.currentTimeMillis(), kind, name, source, stored)
+                    if (alert != NO_REMINDER) {
+                        runCatching { Alarms.set(app, Remind(new, day!!, at, alert)) }
+                            .onSuccess { if (!Notices.allowed(app)) warning = "저장했어요. 알림이 꺼져 있어 울리지 않아요." }
+                            .onFailure { warning = "저장했지만 알림은 걸지 못했어요." }
+                    }
+                    new
                 }.getOrElse {
                     // 기록을 저장하지 못했으면 방금 만든 일정을 되돌려, 다시 눌러도 두 번 생기지 않게 한다
                     eventId?.let { created ->
@@ -254,7 +304,10 @@ class DraftViewModel(app: Application, private val saved: SavedStateHandle) : An
                     null
                 }
             }
-            if (toCalendar && result != null) MoaWidget.refresh(app)
+            if (toCalendar && result != null) {
+                if (found != null) withContext(Dispatchers.IO) { runCatching { Finder.settle(app, found, Found.ADDED) } }
+                MoaWidget.refresh(app)
+            }
             if (result == null) {
                 saving = false
                 message = failure

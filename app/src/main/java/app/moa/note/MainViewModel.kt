@@ -21,6 +21,12 @@ import app.moa.note.data.Export
 import app.moa.note.data.Rec
 import app.moa.note.data.Result
 import app.moa.note.data.Search
+import app.moa.note.core.DateParser
+import app.moa.note.data.Found
+import app.moa.note.data.Remind
+import app.moa.note.notify.Alarms
+import app.moa.note.notify.Finder
+import app.moa.note.notify.Notices
 import app.moa.note.ui.formatDate
 import app.moa.note.ui.formatTime
 import app.moa.note.ui.toDate
@@ -31,7 +37,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 
 sealed interface Screen {
@@ -41,6 +50,8 @@ sealed interface Screen {
     data object Storage : Screen
     data object Import : Screen
     data object Handoff : Screen
+    data object Find : Screen
+    data object Compare : Screen
 }
 
 data class HomeState(
@@ -54,11 +65,12 @@ data class HomeState(
 
 /** 검색 결과의 출처 고르기 */
 enum class Filter(val label: String) {
-    ALL("전체"), NOTES("메모·공유"), VOICE("통화·대화"), GPT("GPT"), CALENDAR("달력");
+    ALL("전체"), NOTES("메모·공유"), MESSAGES("문자·카톡"), VOICE("통화·대화"), GPT("GPT"), CALENDAR("달력");
 
     fun accepts(r: Result) = when (this) {
         ALL -> true
-        NOTES -> r.recId != null && r.kind != Kind.CHAT && r.kind != Kind.VOICE
+        NOTES -> r.recId != null && r.kind != Kind.CHAT && r.kind != Kind.VOICE && r.kind != Kind.MSG
+        MESSAGES -> r.kind == Kind.MSG
         VOICE -> r.kind == Kind.VOICE
         GPT -> r.kind == Kind.CHAT
         CALENDAR -> r.recId == null
@@ -73,6 +85,9 @@ data class DetailState(
     val nearby: List<Result> = emptyList(),
     /** 검색에서 열었을 때 칠해 보여 줄 낱말 */
     val keywords: List<String> = emptyList(),
+    val remind: Remind? = null,
+    /** 알림을 새로 넣을 때 미리 채울 날짜·시각 */
+    val suggested: Pair<LocalDate, LocalTime?>? = null,
 )
 
 data class ImportState(val running: Boolean = false, val report: GptImport.Report? = null, val message: String? = null)
@@ -119,6 +134,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var cleaning by mutableStateOf(false)
         private set
     var handoff by mutableStateOf<HandoffState?>(null)
+    /** 아직 고르지 않은 "찾은 약속" */
+    var found by mutableStateOf(emptyList<Found>())
+        private set
+    var foundExpanded by mutableStateOf(false)
 
     private var importJob: Job? = null
     private var searchJob: Job? = null
@@ -133,11 +152,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             delay(wait)
             val blank = text.isBlank()
             home = home.copy(searching = true)
+            found = withContext(Dispatchers.IO) { store.pending() }
             val state = withContext(Dispatchers.IO) {
                 val zone = ZoneId.systemDefault()
                 if (blank) {
                     // 가져온 대화가 많아도 메모가 밀려나지 않게 따로 가져와 합친다
-                    val recent = store.recent(chat = false) + store.recent(chat = true)
+                    val recent = store.recent(chat = false, quiet = true) + store.recent(chat = true)
                     HomeState(recent.sortedByDescending { it.ts }.map { Search.result(it) })
                 } else {
                     val today = LocalDate.now()
@@ -174,7 +194,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 하루 종일 일정은 UTC 기준이라 하루씩 넓혀 읽고 현지 날짜로 거른다
         val events = CalendarRepo.events(getApplication(), from - 86_400_000, until + 86_400_000)
         val (previous, next) = store.neighbors(rec)
-        return DetailState(rec, store.related(rec), previous, next, Search.nearby(store, events, rec, zone))
+        val parsed = DateParser.parse(rec.body, LocalDateTime.ofInstant(Instant.ofEpochMilli(rec.ts), zone))
+        return DetailState(
+            rec, store.related(rec), previous, next, Search.nearby(store, events, rec, zone),
+            remind = store.remind(rec.id), suggested = parsed?.let { it.date to it.time },
+        )
     }
 
     /** 고른 결과를 GPT에 넘기기 전 미리보기 화면으로. 앞의 [checked]개가 선택된 상태. 아직 아무것도 나가지 않는다. */
@@ -237,7 +261,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 지운 글의 흔적 정리. [chats]면 가져온 GPT 대화를 먼저 모두 지운다. */
-    fun cleanUp(chats: Boolean) {
+    fun cleanUp(chats: Boolean, auto: Boolean = false) {
         if (cleaning || importing.running) {
             message = "가져오기가 끝난 뒤에 해 주세요."
             return
@@ -246,7 +270,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val done = withContext(Dispatchers.IO) {
                 runCatching {
+                    val app = getApplication<App>()
+                    val alerts = store.reminds().map { it.rec }
+                    val items = if (auto) store.pending() else emptyList()
                     if (chats) store.deleteChats()
+                    if (auto) {
+                        store.deleteKind(Kind.MSG)
+                        items.forEach { Notices.cancelFound(app, it.id) }
+                        Finder.forget()
+                        Finder.changed(app)
+                    }
+                    alerts.filter { store.get(it) == null }.forEach { Alarms.cancel(app, it) }
                     store.purge()
                 }.isSuccess
             }
@@ -258,9 +292,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun delete(id: Long) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { store.delete(id) }
+            withContext(Dispatchers.IO) {
+                val app = getApplication<App>()
+                store.pending().filter { it.rec == id }.forEach { Notices.cancelFound(app, it.id) }
+                store.delete(id)
+                Alarms.cancel(app, id)
+                Finder.changed(app)
+            }
             screen = Screen.Home
             search()
+        }
+    }
+
+    fun dismissFound(id: Long) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { Finder.settle(getApplication(), id, Found.DISMISSED) }
+            search()
+        }
+    }
+
+    /** [before]가 null이면 알림을 지운다. */
+    fun setRemind(id: Long, date: LocalDate?, time: LocalTime?, before: Int?) {
+        viewModelScope.launch {
+            val remind = withContext(Dispatchers.IO) {
+                val app = getApplication<App>()
+                if (date == null || before == null) Alarms.remove(app, id) else Alarms.set(app, Remind(id, date, time, before))
+                store.remind(id)
+            }
+            if (detail?.rec?.id == id) detail = detail?.copy(remind = remind)
         }
     }
 

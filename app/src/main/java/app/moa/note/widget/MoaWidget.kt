@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.CalendarContract
 import android.view.View
 import android.widget.RemoteViews
+import app.moa.note.App
 import app.moa.note.MainActivity
 import app.moa.note.R
 import app.moa.note.SpeakActivity
@@ -22,6 +23,7 @@ import app.moa.note.data.CalEvent
 import app.moa.note.data.CalendarRepo
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -134,12 +136,22 @@ class MoaWidget : AppWidgetProvider() {
             val allowed = CalendarRepo.canRead(context)
             val events = if (allowed) lines(context, now, zone) else emptyList()
             val hide = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean(HIDE_TITLES, false)
+            val waiting = runCatching {
+                (context.applicationContext as App).store
+                    .pending(LocalDateTime.ofInstant(Instant.ofEpochMilli(now), zone)).size
+            }.getOrDefault(0)
+            // "찾은 약속" 줄이 있으면 일정 한 줄을 양보한다
+            // 가장 낮은 위젯에서는 일정 대신 그 줄만 보인다
+            val shown = if (waiting > 0) fit - 1 else fit
+            views.setViewVisibility(R.id.widget_found, if (waiting > 0) View.VISIBLE else View.GONE)
+            views.setTextViewText(R.id.widget_found, "찾은 약속 ${waiting}건")
             rows.forEachIndexed { i, row ->
-                val event = events.getOrNull(i).takeIf { i < fit }
+                val event = events.getOrNull(i).takeIf { i < shown }
                 views.setViewVisibility(row, if (event == null) View.GONE else View.VISIBLE)
                 if (event != null) views.setTextViewText(row, "${event.first}  ${if (hide) "일정" else event.second}")
             }
             val note = when {
+                shown == 0 -> null
                 !allowed -> "달력 권한이 없어요.\n여기를 눌러 허용해 주세요."
                 events.isEmpty() -> "오늘·내일 일정이 없어요"
                 else -> null
@@ -166,6 +178,7 @@ class MoaWidget : AppWidgetProvider() {
             )
             views.setOnClickPendingIntent(R.id.widget_memo, open(ACTION_MEMO))
             views.setOnClickPendingIntent(R.id.widget_find, open(ACTION_FIND))
+            views.setOnClickPendingIntent(R.id.widget_found, open(MainActivity.ACTION_INBOX))
             return views
         }
     }

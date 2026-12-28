@@ -19,6 +19,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import app.moa.note.speech.Methods
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -48,9 +51,24 @@ fun StorageScreen(
     onAllowCalendar: () -> Unit,
     onPurge: () -> Unit,
     onDeleteChats: () -> Unit,
+    onFind: () -> Unit,
+    onCompare: () -> Unit,
 ) {
     var askDelete by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    var choosing by rememberSaveable { mutableStateOf(false) }
+    var method by remember { mutableStateOf(Methods.chosenLabel(context)) }
+    if (choosing) MethodDialog(Methods.chosen(context), { choosing = false }) {
+        choosing = false
+        Methods.choose(context, it)
+        method = it.label
+    }
     Page("저장공간", onBack) {
+        BigButton("자동으로 찾기 설정", onFind)
+        Box("말하기") {
+            BigButton("듣는 방법: $method", { choosing = true }, filled = false)
+            BigButton("인식 비교하기", onCompare, filled = false)
+        }
         Box("홈 화면 위젯") {
             Text("위젯의 일정은 홈 화면을 보는 누구에게나 보여요.", style = MaterialTheme.typography.bodyLarge)
             Row(

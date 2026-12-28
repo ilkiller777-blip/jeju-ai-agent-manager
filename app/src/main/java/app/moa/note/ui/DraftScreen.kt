@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.moa.note.DraftViewModel
 import app.moa.note.data.CalendarRepo
+import app.moa.note.notify.Notices
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -67,10 +68,22 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
     BackHandler { close() }
 
     val date = draft.date
+    val memoAlert = date != null && !editing && !draft.calendarOnly
+    val alert = draft.alert()
+    var notify by remember { mutableStateOf(Notices.allowed(context)) }
+    var saveAfterAsk by rememberSaveable { mutableStateOf(false) }
+    val askNotify = rememberNotifyRequest {
+        notify = it
+        if (saveAfterAsk) {
+            saveAfterAsk = false
+            draft.save(toCalendar = false) // 거절해도 저장은 한다
+        }
+    }
     var canUse by remember { mutableStateOf(CalendarRepo.canUse(context)) }
     // 설정에서 권한을 바꾸고 돌아온 경우도 반영
     LifecycleResumeEffect(Unit) {
         canUse = CalendarRepo.canUse(context)
+        notify = Notices.allowed(context)
         draft.refreshCalendars()
         onPauseOrDispose {}
     }
@@ -109,8 +122,25 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
                             filled = false,
                         )
                         if (!draft.calendarOnly) BigButton(
-                            if (editing) "저장" else "메모만 저장",
-                            { draft.save(toCalendar = false) },
+                            when {
+                                editing -> "저장"
+                                !memoAlert -> "메모만 저장"
+                                alert == NO_ALERT -> "메모만 저장 (알림 없음)"
+                                !notify -> "메모만 저장 (알림 꺼짐)"
+                                alert == 0 -> "메모만 저장 (${alertLabel(draft.time != null, 0)} 알림)"
+                                else -> "메모만 저장 (알림 ${alertLabel(draft.time != null, alert)})"
+                            },
+                            {
+                                // 처음이면 '알림' 허용부터 묻는다(안드로이드 13 이상)
+                                val asked = context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+                                    .getBoolean("askedNotify", false)
+                                if (memoAlert && alert != NO_ALERT && !notify && !asked && android.os.Build.VERSION.SDK_INT >= 33) {
+                                    saveAfterAsk = true
+                                    askNotify()
+                                } else {
+                                    draft.save(toCalendar = false)
+                                }
+                            },
                             Modifier.weight(2f),
                             enabled = ready,
                             filled = editing || date == null,
@@ -140,6 +170,13 @@ fun DraftScreen(draft: DraftViewModel, onClose: () -> Unit) {
             singleLine = true,
         )
         if (!editing) WhenSection(draft)
+        if (memoAlert) {
+            AlertButton("메모 알림", draft.time != null, alert) {
+                draft.chooseAlert(it)
+                if (it != NO_ALERT && !notify) askNotify()
+            }
+            if (alert != NO_ALERT) AlertNotes(askNotify)
+        }
         if (!editing && date != null) {
             if (!canUse) {
                 Text("'${if (draft.calendarOnly) "달력에 넣기" else "달력에 넣고 저장"}'를 누르면 달력 사용을 허용할지 먼저 물어봐요.", style = MaterialTheme.typography.bodyLarge)
@@ -258,7 +295,7 @@ private fun ReminderChooser(draft: DraftViewModel) {
     if (draft.time == null) {
         val on = draft.reminder != DraftViewModel.NO_REMINDER
         BigButton(
-            if (on) "알림: 전날 오전 9시" else "알림: 없음",
+            if (on) "달력 알림: 전날 오전 9시" else "달력 알림: 없음",
             { draft.chooseReminder(if (on) DraftViewModel.NO_REMINDER else 30) },
             filled = false,
         )
@@ -266,7 +303,7 @@ private fun ReminderChooser(draft: DraftViewModel) {
     }
     var open by rememberSaveable { mutableStateOf(false) }
     Box {
-        BigButton("알림: ${reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"}", { open = true }, filled = false)
+        BigButton("달력 알림: ${reminders.firstOrNull { it.first == draft.reminder }?.second ?: "없음"}", { open = true }, filled = false)
         DropdownMenu(open, { open = false }) {
             for ((minutes, label) in reminders) {
                 DropdownMenuItem(text = { Text(label) }, onClick = { draft.chooseReminder(minutes); open = false })

@@ -38,8 +38,8 @@ object Search {
     fun run(store: Store, events: List<CalEvent>, query: Query, zone: ZoneId): List<Result> {
         val from = query.period?.from?.millis(zone)
         val until = query.period?.until?.millis(zone)
-        fun records(chat: Boolean?, voice: Boolean = false) =
-            store.search(query.keywords, from, until, chat = chat, voice = voice).map {
+        fun records(chat: Boolean?, voice: Boolean = false, msg: Boolean? = null) =
+            store.search(query.keywords, from, until, chat = chat, voice = voice, msg = msg).map {
                 val rec = it.rec
                 val text = if (rec.kind == Kind.VOICE) Talk.around(rec.body, query.keywords) else snippet(rec.body, query.keywords)
                 result(rec, text, it.matched)
@@ -59,7 +59,8 @@ object Search {
             if (!inPeriod || (query.keywords.isNotEmpty() && matched == 0)) null
             else result(e, ts, snippet(e.detail, query.keywords), matched)
         }.sortedWith(order).take(50)
-        return (records(false) + records(true) + calendar).sortedWith(order)
+        // 받은 메시지가 많아도 메모가 밀려나지 않게 따로 가져온다
+        return (records(false, msg = false) + records(false, msg = true) + records(true) + calendar).sortedWith(order)
     }
 
     /** [results]에 대화가 있을 때, 표시 개수와 상관없이 전부 센 요약. */

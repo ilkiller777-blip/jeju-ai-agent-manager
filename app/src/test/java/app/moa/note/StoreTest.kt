@@ -151,9 +151,19 @@ class StoreTest {
         val requested = info.requestedPermissions!!.toList()
         assertFalse("android.permission.INTERNET" in requested)
         assertEquals(
-            setOf("android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR"),
+            setOf(
+                "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR",
+                "android.permission.POST_NOTIFICATIONS", "android.permission.RECORD_AUDIO",
+                "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.SCHEDULE_EXACT_ALARM",
+            ),
             requested.filter { it.startsWith("android.permission.") }.toSet(),
         )
         assertEquals(0, info.applicationInfo!!.flags and android.content.pm.ApplicationInfo.FLAG_ALLOW_BACKUP)
+        @Suppress("DEPRECATION")
+        val services = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SERVICES).services!!
+        assertEquals(
+            "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+            services.single { it.name.endsWith("MessageListener") }.permission,
+        )
     }
 }

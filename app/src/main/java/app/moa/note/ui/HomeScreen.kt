@@ -73,6 +73,8 @@ fun HomeScreen(
     focusSearch: Int,
     timeOrder: Boolean?,
     onTimeOrder: (Boolean) -> Unit,
+    onFind: () -> Unit,
+    inbox: (@Composable () -> Unit)? = null,
 ) {
     val searching = query.isNotBlank()
     val focus = remember { FocusRequester() }
@@ -83,6 +85,9 @@ fun HomeScreen(
             TopAppBar(
                 title = { Text("모아", fontWeight = FontWeight.Bold) },
                 actions = {
+                    TextButton(onFind, Modifier.heightIn(min = 48.dp)) {
+                        Text("자동 찾기", style = MaterialTheme.typography.titleMedium)
+                    }
                     TextButton(onStorage, Modifier.heightIn(min = 48.dp)) {
                         Text("저장공간", style = MaterialTheme.typography.titleMedium)
                     }
@@ -125,6 +130,7 @@ fun HomeScreen(
                 if (showCalendarButton && searching) item {
                     BigButton("달력도 함께 찾기 (권한 허용)", onAllowCalendar, filled = false)
                 }
+                if (!searching && inbox != null) item(key = "found") { inbox() }
                 if (state.results.isEmpty()) {
                     if (!state.searching) {
                         item { Empty(searching) }
